@@ -873,70 +873,142 @@ def verify_option_evaluation(
     return verify_proposal(scenario, proposal)
 
 
-def generate_deterministic_fallback(
+def generate_deterministic_fallback_options(
     scenario: DecisionScenario,
     rejected_option_id: Optional[str] = None,
-) -> tuple[Optional[OptionEvaluation], list[AuditEntry], str]:
-    """Generate and independently verify deterministic fallback alternatives.
+) -> tuple[list[OptionEvaluation], dict[str, list[str]], list[AuditEntry], str]:
+    """Generate and independently verify safe deterministic fallback alternatives.
 
-    Called when an AI proposal or all proposed options fail verification.
-    Never labels an impossible plan VERIFIED. If even postponing optional
-    activities cannot satisfy deadlines or essential budget, returns None with
-    an honest explanation.
+    When applicable, synthesizes BOTH:
+    1. A conditional, budget-capped participation alternative respecting the user's
+       requested activity window (leaving a safety cushion where possible, with an
+       explicit estimated-cost / availability caveat — never inventing guaranteed prices).
+    2. A zero-cost, zero-duration postponement alternative prioritizing obligations.
+
+    Returns (verified_fallbacks, fallback_caveats, audit_entries, summary_msg).
     """
     from core.engine import evaluate_option
 
     ref_pkt = scenario.reference_time.astimezone(PKT_TZ)
     audit_entries: list[AuditEntry] = []
     candidates: list[DecisionOption] = []
+    candidate_caveats: dict[str, list[str]] = {}
 
-    # 1. Existing other scenario options
+    # 1. Existing other scenario options (excluding the rejected target)
     for opt in scenario.options:
         if rejected_option_id is not None and opt.id == rejected_option_id:
             continue
         candidates.append(opt)
 
-    # 2. Synthesize a budget-capped & time-trimmed fallback from the rejected option (if applicable)
+    # 2. Identify rejected non-postponement reference option to synthesize an affordable compromise
     rejected_opt = next(
         (o for o in scenario.options if o.id == rejected_option_id), None
     )
+    if rejected_opt is None:
+        rejected_opt = next(
+            (o for o in scenario.options if not o.is_postponement and (o.cost_pkr > 0 or o.duration_minutes > 0)),
+            None,
+        )
+
     baseline_fin = _independent_financial_totals(scenario.financial_state, 0)
     max_affordable_cost = max(
         0,
         baseline_fin["projected_balance_pkr"] - scenario.financial_state.safety_buffer_pkr,
     )
+    if (
+        scenario.financial_state.days_until_allowance > 0
+        and scenario.financial_state.essential_daily_expense_pkr > 0
+    ):
+        safety_cushion = min(100, scenario.financial_state.essential_daily_expense_pkr // 5)
+    else:
+        safety_cushion = 0
+
     if rejected_opt is not None and (
         rejected_opt.cost_pkr > max_affordable_cost or rejected_opt.duration_minutes > 0
     ):
-        trimmed_cost = min(rejected_opt.cost_pkr, max_affordable_cost)
-        trimmed_duration = (
-            min(rejected_opt.duration_minutes, 60)
-            if rejected_opt.duration_minutes > 60
-            else rejected_opt.duration_minutes
+        if rejected_opt.cost_pkr > 0:
+            if max_affordable_cost > safety_cushion and rejected_opt.cost_pkr > (max_affordable_cost - safety_cushion):
+                target_cost = max_affordable_cost - safety_cushion
+            else:
+                target_cost = min(rejected_opt.cost_pkr, max_affordable_cost)
+        else:
+            target_cost = 0
+
+        # Only propose a paid participation compromise if we can afford a positive cap
+        # (or if the original activity itself was free and only needed duration trimming).
+        can_build_compromise = (target_cost > 0) or (
+            rejected_opt.cost_pkr == 0 and rejected_opt.duration_minutes > 0
         )
-        if trimmed_cost > 0 or trimmed_duration > 0:
-            trimmed_start = rejected_opt.start_time if trimmed_duration > 0 else None
-            trimmed_end = (
-                trimmed_start + timedelta(minutes=trimmed_duration)
-                if trimmed_start is not None
-                else None
-            )
-            candidates.append(
-                DecisionOption(
-                    id=f"fallback_trimmed_{rejected_opt.id}",
-                    title=f"Scaled-down alternative to '{rejected_opt.title}'",
+        if can_build_compromise:
+            # Try keeping the full requested window first; if infeasible academically, trim within the same window
+            duration_trials: list[int] = []
+            if rejected_opt.duration_minutes > 0:
+                duration_trials.append(rejected_opt.duration_minutes)
+                for shorter in (90, 60, 45, 30):
+                    if shorter < rejected_opt.duration_minutes and shorter not in duration_trials:
+                        duration_trials.append(shorter)
+            else:
+                duration_trials.append(0)
+
+            chosen_compromise: Optional[DecisionOption] = None
+            for trial_dur in duration_trials:
+                trial_start = rejected_opt.start_time if trial_dur > 0 else None
+                trial_end = (
+                    trial_start + timedelta(minutes=trial_dur)
+                    if trial_start is not None
+                    else None
+                )
+                if (
+                    trial_end is not None
+                    and rejected_opt.end_time is not None
+                    and trial_end > rejected_opt.end_time
+                ):
+                    trial_end = rejected_opt.end_time
+                    trial_dur = int((trial_end - trial_start).total_seconds() // 60)
+                    if trial_dur <= 0:
+                        continue
+                cost_label = f"up to Rs. {target_cost:,}" if target_cost > 0 else "Rs. 0"
+                trial_opt = DecisionOption(
+                    id=f"fallback_affordable_{rejected_opt.id}",
+                    title=f"Conditional budget-capped '{rejected_opt.title}' ({cost_label})",
                     description=(
-                        f"Deterministic fallback capped at Rs. {trimmed_cost} and "
-                        f"{trimmed_duration} minutes to fit budget and deadlines."
+                        f"Conditional Python fallback keeping your requested window with an "
+                        f"estimated spending cap of Rs. {target_cost:,} ({trial_dur} min) "
+                        f"so essential expenses and deadlines remain protected."
                     ),
-                    cost_pkr=trimmed_cost,
-                    duration_minutes=trimmed_duration,
-                    start_time=trimmed_start,
-                    end_time=trimmed_end,
+                    cost_pkr=target_cost,
+                    duration_minutes=trial_dur,
+                    start_time=trial_start,
+                    end_time=trial_end,
                     is_postponement=False,
                     source=AssumptionSource.CALCULATED,
                 )
-            )
+                probe_scenario = scenario.model_copy(
+                    update={"options": [*scenario.options, trial_opt]}
+                )
+                probe_ev = evaluate_option(probe_scenario, trial_opt, verify=True)
+                if probe_ev.verification.status == VerificationStatus.VERIFIED:
+                    chosen_compromise = trial_opt
+                    break
+
+            if chosen_compromise is not None:
+                candidates.append(chosen_compromise)
+                caveat_notes: list[str] = []
+                if target_cost > 0:
+                    caveat_notes.append(
+                        f"Conditional alternative with an estimated cap of Rs. {target_cost:,} "
+                        f"(not a confirmed price — verify an affordable option or partial participation)."
+                    )
+                if (
+                    rejected_opt.duration_minutes > 0
+                    and chosen_compromise.duration_minutes < rejected_opt.duration_minutes
+                ):
+                    caveat_notes.append(
+                        f"Shortened from {rejected_opt.duration_minutes}m to "
+                        f"{chosen_compromise.duration_minutes}m within your requested window to protect deadlines."
+                    )
+                if caveat_notes:
+                    candidate_caveats[chosen_compromise.id] = caveat_notes
 
     # 3. Always include a zero-cost, zero-duration postponement fallback
     has_zero_postpone = any(
@@ -959,8 +1031,11 @@ def generate_deterministic_fallback(
         )
 
     verified_fallbacks: list[OptionEvaluation] = []
+    seen_ids: set[str] = set()
     for cand in candidates:
-        # Evaluate candidate in a scenario that includes it only if not already present
+        if cand.id in seen_ids:
+            continue
+        seen_ids.add(cand.id)
         eval_scenario = scenario
         if all(o.id != cand.id for o in scenario.options):
             eval_scenario = scenario.model_copy(
@@ -981,9 +1056,9 @@ def generate_deterministic_fallback(
             ),
         )
         msg = (
-            f"Deterministic fallback '{best.option.title}' verified feasible "
-            f"(projected balance Rs. {best.financial_forecast.projected_remaining_balance_pkr}, "
-            f"remaining free time {best.remaining_free_minutes} min)."
+            f"Verified {len(verified_fallbacks)} deterministic fallback option(s) "
+            f"(highest balance: '{best.option.title}' at Rs. "
+            f"{best.financial_forecast.projected_remaining_balance_pkr})."
         )
         audit_entries.append(
             AuditEntry(
@@ -994,11 +1069,16 @@ def generate_deterministic_fallback(
                 summary=msg,
                 details={
                     "rejected_option_id": rejected_option_id,
-                    "fallback_option_id": best.option.id,
+                    "fallback_option_ids": [ev.option.id for ev in verified_fallbacks],
                 },
             )
         )
-        return best, audit_entries, msg
+        active_caveats = {
+            ev.option.id: candidate_caveats[ev.option.id]
+            for ev in verified_fallbacks
+            if ev.option.id in candidate_caveats
+        }
+        return verified_fallbacks, active_caveats, audit_entries, msg
 
     impossible_msg = (
         "No feasible deterministic fallback exists under current deadlines, "
@@ -1015,4 +1095,31 @@ def generate_deterministic_fallback(
             details={"rejected_option_id": rejected_option_id},
         )
     )
-    return None, audit_entries, impossible_msg
+    return [], {}, audit_entries, impossible_msg
+
+
+def generate_deterministic_fallback(
+    scenario: DecisionScenario,
+    rejected_option_id: Optional[str] = None,
+) -> tuple[Optional[OptionEvaluation], list[AuditEntry], str]:
+    """Generate and independently verify the top deterministic fallback alternative.
+
+    Preserves the single-evaluation API for existing callers while delegating to
+    `generate_deterministic_fallback_options`.
+    """
+    verified_fallbacks, _caveats, audit_entries, msg = (
+        generate_deterministic_fallback_options(
+            scenario, rejected_option_id=rejected_option_id
+        )
+    )
+    if not verified_fallbacks:
+        return None, audit_entries, msg
+    best = max(
+        verified_fallbacks,
+        key=lambda ev: (
+            ev.financial_forecast.projected_remaining_balance_pkr,
+            ev.remaining_free_minutes,
+            ev.option.id,
+        ),
+    )
+    return best, audit_entries, msg

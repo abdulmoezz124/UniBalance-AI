@@ -40,6 +40,7 @@ from ui.dashboard import (
     KEY_SCHEDULE_SELECTED_OPTION,
     default_schedule_option_id,
 )
+from services.browser_storage import get_storage_status_badge
 from services.voice_service import (
     TranscriptionResult,
     compute_audio_hash,
@@ -152,6 +153,8 @@ def clear_result_state(state: MutableMapping[str, Any]) -> None:
     state[KEY_ANALYSIS_ERROR] = None
     state[KEY_SCHEDULE_SELECTED_OPTION] = None
     state[KEY_ASSUMPTION_FORM_VERSION] = int(state.get(KEY_ASSUMPTION_FORM_VERSION, 0)) + 1
+    state["ub_voice_update_preview"] = None
+    state["ub_manual_expense_preview"] = None
 
 
 def _restore_custom_profile_widget_key(state: MutableMapping[str, Any]) -> None:
@@ -225,6 +228,8 @@ def activate_demo_scenario(
     state[KEY_ANALYSIS_ERROR] = None
     state[KEY_SCHEDULE_SELECTED_OPTION] = default_schedule_option_id(result)
     state[KEY_ASSUMPTION_FORM_VERSION] = int(state.get(KEY_ASSUMPTION_FORM_VERSION, 0)) + 1
+    state["ub_voice_update_preview"] = None
+    state["ub_manual_expense_preview"] = None
     return result
 
 
@@ -298,6 +303,8 @@ def submit_decision_analysis(
     state[KEY_ANALYSIS_ELAPSED_MS] = elapsed
     state[KEY_SCHEDULE_SELECTED_OPTION] = default_schedule_option_id(result)
     state[KEY_ASSUMPTION_FORM_VERSION] = int(state.get(KEY_ASSUMPTION_FORM_VERSION, 0)) + 1
+    state["ub_voice_update_preview"] = None
+    state["ub_manual_expense_preview"] = None
     return result
 
 
@@ -361,11 +368,15 @@ def render_profile_selector(profiles: list[StudentProfile]) -> StudentProfile:
 
     active_preview_id = st.session_state.get(KEY_SELECTED_PROFILE_ID, profile_ids[0])
     is_custom_selected = active_preview_id == CUSTOM_PROFILE_ID
-    badge_html = (
-        status_badge_html("My Profile", "green")
-        if is_custom_selected
-        else status_badge_html("Demo Profile", "blue")
-    )
+    if is_custom_selected:
+        st_label, st_tone = get_storage_status_badge(st.session_state)
+        badge_html = (
+            status_badge_html("My Profile", "green")
+            + " "
+            + status_badge_html(st_label, st_tone)
+        )
+    else:
+        badge_html = status_badge_html("Demo Profile", "blue")
 
     # Place label + badge cleanly above the dropdown row with clear vertical separation
     st.markdown(
@@ -391,7 +402,7 @@ def render_profile_selector(profiles: list[StudentProfile]) -> StudentProfile:
     with col_meta:
         if selected_id == CUSTOM_PROFILE_ID and custom_data is not None:
             st.markdown(
-                render_custom_profile_summary_html(custom_data),
+                render_custom_profile_summary_html(custom_data, st.session_state),
                 unsafe_allow_html=True,
             )
         else:
@@ -411,6 +422,7 @@ def render_profile_selector(profiles: list[StudentProfile]) -> StudentProfile:
         clear_results_fn=clear_result_state,
         selected_profile_key=KEY_SELECTED_PROFILE_ID,
         active_profile_key=KEY_ACTIVE_PROFILE_ID,
+        default_demo_profile_id=profiles[0].id,
     )
     return profile
 
@@ -440,8 +452,12 @@ def render_readonly_demo_profile(profile: StudentProfile) -> None:
     )
 
 
-def render_voice_and_text_input(*, show_heading: bool = True) -> bool:
-    """Render recorder, playback, editable text box, Clear, and Analyze buttons.
+def render_voice_and_text_input(
+    *,
+    show_heading: bool = True,
+    on_preview_update: Optional[Callable[[], None]] = None,
+) -> bool:
+    """Render recorder, playback, editable text box, Clear, Analyze, and optional Preview Update.
 
     Returns True only when the user explicitly clicks Analyze Decision with non-empty text.
     """
@@ -525,31 +541,61 @@ def render_voice_and_text_input(*, show_heading: bool = True) -> bool:
     )
 
     has_text = bool(str(st.session_state.get(KEY_DECISION_TEXT, "")).strip())
-    col_analyze, col_clear = st.columns([2.2, 1])
-    with col_analyze:
-        analyze_clicked = st.button(
-            "Analyze Decision",
-            type="primary",
-            use_container_width=True,
-            disabled=not has_text,
-        )
-    with col_clear:
-        st.button(
-            "Clear Input",
-            use_container_width=True,
-            on_click=clear_input_state,
-            args=(st.session_state,),
-        )
+    preview_clicked = False
+    if on_preview_update is not None:
+        col_analyze, col_preview, col_clear = st.columns([1.65, 1.55, 1.0])
+        with col_analyze:
+            analyze_clicked = st.button(
+                "Analyze Decision",
+                type="primary",
+                use_container_width=True,
+                disabled=not has_text,
+            )
+        with col_preview:
+            preview_clicked = st.button(
+                "Preview Update",
+                key="ub_btn_preview_update",
+                use_container_width=True,
+                disabled=not has_text,
+                help="Parse one profile update (activity, task, priority, progress, or balance/expense/income) and review it before confirming.",
+            )
+        with col_clear:
+            st.button(
+                "Clear Input",
+                use_container_width=True,
+                on_click=clear_input_state,
+                args=(st.session_state,),
+            )
+    else:
+        col_analyze, col_clear = st.columns([2.2, 1])
+        with col_analyze:
+            analyze_clicked = st.button(
+                "Analyze Decision",
+                type="primary",
+                use_container_width=True,
+                disabled=not has_text,
+            )
+        with col_clear:
+            st.button(
+                "Clear Input",
+                use_container_width=True,
+                on_click=clear_input_state,
+                args=(st.session_state,),
+            )
+
+    if preview_clicked and has_text and on_preview_update is not None:
+        on_preview_update()
 
     with st.expander("Privacy & Processing", expanded=False):
         st.markdown(
             "- **Voice transcription:** English audio is transcribed on the application "
             "server using offline Whisper (`base`, CPU). Recordings are processed in memory, "
             "never permanently stored, and never sent to Gemini or external speech APIs.\n"
-            "- **AI analysis:** Only the final text you explicitly submit via **Analyze Decision** "
-            "is sent to Gemini to extract details and propose options.\n"
-            "- **Verification:** All budgets, schedules, deadlines, and feasibility checks are "
-            "calculated independently in Python."
+            "- **AI analysis & updates:** Text is sent to Gemini only when you click "
+            "**Analyze Decision** (for advice) or **Preview Update** (to propose one update "
+            "you must explicitly confirm before anything changes). Raw transcripts are never saved.\n"
+            "- **Verification:** All budgets, schedules, deadlines, and profile updates are "
+            "validated and calculated independently in Python."
         )
 
     return bool(analyze_clicked and has_text)

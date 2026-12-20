@@ -15,7 +15,25 @@ from core.agent import (
 from core.engine import load_demo_profiles, load_demo_scenarios
 from core.profiles import CUSTOM_PROFILE_ID
 from core.schemas import DecisionScenario, PKT_TZ
+from services.browser_storage import mount_browser_storage_bridge
 from services.gemini_service import GeminiService
+from ui.behavior_ui import (
+    KEY_BEHAVIOR_DEMO_ACTIVE,
+    activate_behavior_learning_demo,
+    init_behavior_ui_state,
+    render_behavior_learning_demo_view,
+)
+from ui.voice_commands_ui import (
+    init_voice_command_state,
+    request_update_preview,
+)
+from ui.daily_planner_ui import (
+    KEY_HOSTEL_DEMO_ACTIVE,
+    activate_hostel_evening_demo,
+    init_daily_planner_state,
+    render_hostel_evening_demo_view,
+    render_personalized_today_dashboard,
+)
 from ui.dashboard import (
     KEY_ASSUMPTION_FORM_VERSION,
     KEY_BASE_AGENT_RESULT,
@@ -27,7 +45,13 @@ from ui.dashboard import (
     render_decision_dashboard,
     sync_schedule_selection_to_recommended,
 )
-from ui.profile_manager import get_available_profiles, get_custom_profile
+from ui.profile_manager import (
+    KEY_CUSTOM_PROFILE,
+    KEY_PENDING_PROFILE_SELECT,
+    KEY_PROFILE_FEEDBACK,
+    get_available_profiles,
+    get_custom_profile,
+)
 from ui.styles import (
     escape_text,
     inject_styles,
@@ -114,7 +138,15 @@ def _load_current_demo_scenarios() -> list[DecisionScenario]:
 
 def _on_select_demo(scenario: DecisionScenario) -> None:
     """Callback running before widgets instantiate so profile selector updates cleanly."""
+    st.session_state[KEY_HOSTEL_DEMO_ACTIVE] = False
+    st.session_state[KEY_BEHAVIOR_DEMO_ACTIVE] = False
     activate_demo_scenario(st.session_state, scenario)
+
+
+def _on_select_behavior_demo() -> None:
+    """Open the isolated synthetic Behavior Learning Demo cleanly."""
+    st.session_state[KEY_HOSTEL_DEMO_ACTIVE] = False
+    activate_behavior_learning_demo(st.session_state)
 
 
 def _render_demo_cards(
@@ -123,20 +155,94 @@ def _render_demo_cards(
     compact: bool = False,
     stacked: bool = False,
 ) -> None:
-    """Render three one-click demo scenario cards (Python-only, 0 AI calls)."""
+    """Render one-click Hostel Evening simulation + three decision demo cards (Python-only, 0 AI calls)."""
     st.markdown(
         '<div class="ub-field-head" style="margin-bottom:0.2rem;">'
         '<span class="ub-home-heading" style="margin:0;">Try a Scenario</span>'
         f'{status_badge_html("Demo · Python-only", "blue")}'
         "</div>"
         '<p class="ub-home-sub">'
-        "Explore realistic student decisions with instant calculations. "
-        "Each demo uses its own sample student and circumstances."
+        "Explore realistic student schedules and decisions with instant calculations. "
+        "Each demo uses its own sample student and never alters your personal profile."
         "</p>",
         unsafe_allow_html=True,
     )
 
-    containers = [st.container() for _ in scenarios] if stacked else st.columns(len(scenarios))
+    hostel_icon = (
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>'
+    )
+    behavior_icon = (
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/>'
+        '<line x1="6" y1="20" x2="6" y2="14"/></svg>'
+    )
+    hostel_card_html = (
+        '<div class="ub-demo-card">'
+        '<div class="ub-demo-top">'
+        f'<span class="ub-demo-icon">{hostel_icon}</span>'
+        '<span class="ub-demo-title">Hostel Evening — Can I Still Finish?</span>'
+        f'<span style="margin-left:auto;">{status_badge_html("Daily Planner", "green")}</span>'
+        "</div>"
+        '<p class="ub-demo-desc">4 PM hostel routine, Quiz Prep (90m) + Assignment (3h), and a 2h gaming disruption.</p>'
+        '<p class="ub-demo-student">Hostel Student · Simulation Clock 4:00 PM PKT</p>'
+        "</div>"
+    )
+    behavior_card_html = (
+        '<div class="ub-demo-card">'
+        '<div class="ub-demo-top">'
+        f'<span class="ub-demo-icon">{behavior_icon}</span>'
+        '<span class="ub-demo-title">Behavior Learning Demo</span>'
+        f'<span style="margin-left:auto;">{status_badge_html("Habit Insights", "blue")}</span>'
+        "</div>"
+        '<p class="ub-demo-desc">Multi-day logged lunch (52m avg vs 30m planned), commute, and gaming overrun insights.</p>'
+        '<p class="ub-demo-student">Saad · Synthetic History (Isolated from Personal Data)</p>'
+        "</div>"
+    )
+
+    if stacked:
+        st.markdown(hostel_card_html, unsafe_allow_html=True)
+        st.button(
+            "Explore Hostel Evening",
+            key=f"ub_demo_btn_hostel_evening_{'c' if compact else 'h'}",
+            use_container_width=True,
+            on_click=activate_hostel_evening_demo,
+            args=(st.session_state,),
+        )
+        st.markdown('<div class="ub-demo-spacer"></div>', unsafe_allow_html=True)
+        st.markdown(behavior_card_html, unsafe_allow_html=True)
+        st.button(
+            "Explore Behavior Learning",
+            key=f"ub_demo_btn_behavior_learning_{'c' if compact else 'h'}",
+            use_container_width=True,
+            on_click=_on_select_behavior_demo,
+        )
+        st.markdown('<div class="ub-demo-spacer"></div>', unsafe_allow_html=True)
+        containers = [st.container() for _ in scenarios]
+    else:
+        top_c1, top_c2 = st.columns(2)
+        with top_c1:
+            st.markdown(hostel_card_html, unsafe_allow_html=True)
+            st.button(
+                "Explore Hostel Evening",
+                key=f"ub_demo_btn_hostel_evening_{'c' if compact else 'h'}",
+                use_container_width=True,
+                on_click=activate_hostel_evening_demo,
+                args=(st.session_state,),
+            )
+        with top_c2:
+            st.markdown(behavior_card_html, unsafe_allow_html=True)
+            st.button(
+                "Explore Behavior Learning",
+                key=f"ub_demo_btn_behavior_learning_{'c' if compact else 'h'}",
+                use_container_width=True,
+                on_click=_on_select_behavior_demo,
+            )
+        st.markdown('<div class="ub-demo-spacer"></div>', unsafe_allow_html=True)
+        containers = list(st.columns(len(scenarios)))
+
     for idx, (container, sc) in enumerate(zip(containers, scenarios)):
         meta = _DEMO_METADATA.get(
             sc.id,
@@ -213,28 +319,55 @@ def main() -> None:
         st.session_state,
         default_profile_id=profiles[0].id if profiles else None,
     )
+    init_daily_planner_state(st.session_state)
+    init_behavior_ui_state(st.session_state)
+    init_voice_command_state(st.session_state)
+
+    # Mount invisible localStorage bridge BEFORE profile selector so restoration & save confirmations apply immediately
+    mount_browser_storage_bridge(
+        st.session_state,
+        custom_profile_key=KEY_CUSTOM_PROFILE,
+        active_profile_key=KEY_ACTIVE_PROFILE_ID,
+        pending_select_key=KEY_PENDING_PROFILE_SELECT,
+        feedback_key=KEY_PROFILE_FEEDBACK,
+    )
 
     active_result = st.session_state.get(KEY_AGENT_RESULT)
     active_demo_id = st.session_state.get(KEY_ACTIVE_DEMO_ID)
+    hostel_demo_active = bool(st.session_state.get(KEY_HOSTEL_DEMO_ACTIVE, False))
+    behavior_demo_active = bool(st.session_state.get(KEY_BEHAVIOR_DEMO_ACTIVE, False))
 
-    # Compact brand header with contextual mode badge
+    # Compact brand header with truthful contextual mode badge
     header_badge = None
     active_outcome = (
         classify_agent_outcome(active_result) if active_result is not None else None
     )
-    if active_result is not None:
+    if behavior_demo_active and active_result is None:
+        header_badge = ("Behavior Learning Demo", "blue")
+    elif hostel_demo_active and active_result is None:
+        header_badge = ("Hostel Simulation · 4 PM", "amber")
+    elif active_result is not None:
         if active_outcome == ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE:
             header_badge = ("AI Unavailable", "amber")
         elif active_outcome == ResultOutcomeCategory.INVALID_AI_RESPONSE:
             header_badge = ("Invalid AI Output", "amber")
+        elif active_outcome == ResultOutcomeCategory.MISSING_REQUIRED_INFO:
+            header_badge = ("Needs Input", "amber")
         elif active_result.manual_fallback_used:
             header_badge = ("Local Manual Plan", "blue")
+        elif active_outcome == ResultOutcomeCategory.GENUINE_INFEASIBILITY:
+            header_badge = ("No Feasible Plan", "red")
         elif active_demo_id and active_result.metrics.python_only_mode:
             header_badge = ("Demo Scenario", "blue")
-        elif active_result.metrics.python_only_mode:
+        elif active_outcome == ResultOutcomeCategory.DETERMINISTIC_FALLBACK or active_result.metrics.python_only_mode:
             header_badge = ("Local Fallback", "amber")
-        else:
+        elif (
+            active_result.recommendation is not None
+            and active_result.recommendation.recommended_option_id is not None
+        ):
             header_badge = ("AI + Verified", "green")
+        else:
+            header_badge = ("Analysis Pending", "amber")
     render_brand_header(mode_badge=header_badge)
 
     all_profiles = get_available_profiles(st.session_state, profiles)
@@ -252,8 +385,58 @@ def main() -> None:
         active_result = st.session_state.get(KEY_AGENT_RESULT)
         active_demo_id = st.session_state.get(KEY_ACTIVE_DEMO_ID)
 
+    if behavior_demo_active and active_result is None:
+        render_behavior_learning_demo_view(st.session_state)
+        return
+
+    if hostel_demo_active and active_result is None:
+        render_hostel_evening_demo_view(st.session_state)
+        return
+
     if active_result is None:
-        # Initial Home Experience — compact 2-column desktop layout (stacks on mobile)
+        active_personal = (
+            get_custom_profile(st.session_state)
+            if selected_profile.id == CUSTOM_PROFILE_ID
+            else None
+        )
+        if active_personal is not None:
+            def _trigger_custom_analysis() -> None:
+                with st.spinner("Analyzing decision with Gemini and verifying in Python..."):
+                    submit_decision_analysis(
+                        st.session_state,
+                        profile=selected_profile,
+                    )
+                st.rerun()
+
+            def _trigger_preview_update() -> None:
+                with st.spinner("Previewing update with Gemini and validating in Python..."):
+                    request_update_preview(
+                        st.session_state,
+                        personal=active_personal,
+                        user_text=str(st.session_state.get(KEY_DECISION_TEXT, "")),
+                    )
+                st.rerun()
+
+            render_personalized_today_dashboard(
+                personal=active_personal,
+                state=st.session_state,
+                render_voice_input_fn=lambda: render_voice_and_text_input(
+                    show_heading=True,
+                    on_preview_update=_trigger_preview_update,
+                ),
+                on_analyze_fn=_trigger_custom_analysis,
+                render_demo_cards_fn=lambda: _render_demo_cards(
+                    demo_scenarios, compact=False, stacked=False
+                ),
+                analysis_error=st.session_state.get(KEY_ANALYSIS_ERROR),
+            )
+            return
+
+        # Initial Home Experience (no custom profile active) — compact 2-column desktop layout
+        st.info(
+            "Using a sample demo profile. Click **Create My Profile** above to unlock your "
+            "automatic **Today Dashboard**, **Eisenhower Priority Matrix**, and **Adaptive Day Replanner** (0 AI calls)."
+        )
         col_input, col_demos = st.columns([1.42, 1], gap="large")
         with col_input:
             analyze_clicked = render_voice_and_text_input(show_heading=True)

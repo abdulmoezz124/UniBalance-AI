@@ -255,10 +255,20 @@ def build_kpi_summary(result: AgentDecisionResult) -> dict[str, Any]:
         bal_tone = "green" if f.surplus_pkr >= 100 else "amber"
 
     free_val = format_minutes(ev.remaining_free_minutes)
+    is_multi_day_horizon = False
+    if result.scenario is not None and ev.task_outcomes:
+        ref_day = result.scenario.reference_time.astimezone(PKT_TZ).date()
+        max_dl_day = max(o.deadline.astimezone(PKT_TZ).date() for o in ev.task_outcomes)
+        is_multi_day_horizon = max_dl_day > ref_day
+    free_label = "Free Time Until Deadline" if is_multi_day_horizon else "Available Free Time"
     free_sub = (
         f"{format_minutes(ev.total_unfinished_minutes)} unfinished"
         if ev.total_unfinished_minutes > 0
-        else "All mandatory tasks fit"
+        else (
+            "Across planning horizon (excl. sleep & tasks)"
+            if is_multi_day_horizon
+            else "Remaining today before deadlines"
+        )
     )
     free_tone = "red" if ev.total_unfinished_minutes > 0 else "neutral"
 
@@ -296,6 +306,7 @@ def build_kpi_summary(result: AgentDecisionResult) -> dict[str, Any]:
         "balance_value": bal_val,
         "balance_sub": bal_sub,
         "balance_tone": bal_tone,
+        "free_time_label": free_label,
         "free_time_value": free_val,
         "free_time_sub": free_sub,
         "free_time_tone": free_tone,
@@ -508,6 +519,41 @@ def format_audit_entry_human(entry: AuditEntry) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _filter_actionable_caveats(caveats: list[str]) -> tuple[list[str], Optional[str], str]:
+    """Filter out negative coordination strings and classify badge label truthfully.
+
+    Returns `(actionable_caveats, badge_label_or_None, info_prefix)`.
+    """
+    neg_phrases = (
+        "no coordination",
+        "not required",
+        "none required",
+        "solo activity",
+        "doesn't require",
+        "does not require",
+        "no agreement needed",
+        "no rescheduling",
+    )
+    cleaned = [
+        c.strip()
+        for c in caveats
+        if c and c.strip() and not any(p in c.lower() for p in neg_phrases)
+    ]
+    if not cleaned:
+        return [], None, ""
+    joined = " ".join(cleaned).lower()
+    has_coord = any(
+        kw in joined
+        for kw in ("coordinat", "reschedul", "agree", "friends", "availab", "window", "check with")
+    )
+    has_est = any(kw in joined for kw in ("estimate", "conditional", "price", "cap"))
+    if has_coord:
+        return cleaned, "Needs coordination", "Requires coordination / estimate check:"
+    if has_est:
+        return cleaned, "Estimated price", "Estimate check:"
+    return cleaned, "Note", "Note:"
+
+
 def render_recommended_decision(result: AgentDecisionResult) -> None:
     """Render Section A: Prominent Recommended Decision or honest failure/input card."""
     import streamlit as st
@@ -638,15 +684,22 @@ def render_recommended_decision(result: AgentDecisionResult) -> None:
         else f"Creates a {format_pkr(f.shortfall_pkr)} shortfall before allowance."
     )
     mandatory = [o for o in ev.task_outcomes if o.mandatory]
+    is_multi_day = (
+        result.scenario is not None
+        and bool(ev.task_outcomes)
+        and max(o.deadline.astimezone(PKT_TZ).date() for o in ev.task_outcomes)
+        > result.scenario.reference_time.astimezone(PKT_TZ).date()
+    )
+    free_scope = "until final deadline" if is_multi_day else "today"
     if mandatory:
         min_slack = min(o.slack_minutes for o in mandatory)
         acad_consequence = (
             f"All {len(mandatory)} mandatory deadline(s) met with {format_minutes(min_slack)} minimum slack "
-            f"and {format_minutes(ev.remaining_free_minutes)} total free time."
+            f"and {format_minutes(ev.remaining_free_minutes)} free time {free_scope}."
         )
     else:
         acad_consequence = (
-            f"No mandatory deadlines blocked; {format_minutes(ev.remaining_free_minutes)} free time remains."
+            f"No mandatory deadlines blocked; {format_minutes(ev.remaining_free_minutes)} free time remains {free_scope}."
         )
 
     st.markdown(
@@ -681,11 +734,11 @@ def render_recommended_decision(result: AgentDecisionResult) -> None:
     )
 
     # Conditional verification notice, coordination caveats & warnings
-    rec_caveats = result.option_caveats.get(ev.option.id, [])
+    rec_caveats, _rec_badge, rec_prefix = _filter_actionable_caveats(
+        result.option_caveats.get(ev.option.id, [])
+    )
     if rec_caveats:
-        st.info(
-            "**Requires coordination / estimate check:** " + " · ".join(rec_caveats)
-        )
+        st.info(f"**{rec_prefix}** " + " · ".join(rec_caveats))
 
     if unconfirmed:
         labels = ", ".join(a.label for a in unconfirmed)
@@ -716,7 +769,7 @@ def render_key_metrics(result: AgentDecisionResult) -> None:
     cols = st.columns(4)
     cards = [
         (kpis["balance_label"], kpis["balance_value"], kpis["balance_sub"], kpis["balance_tone"]),
-        ("Available Free Time", kpis["free_time_value"], kpis["free_time_sub"], kpis["free_time_tone"]),
+        (kpis.get("free_time_label", "Available Free Time"), kpis["free_time_value"], kpis["free_time_sub"], kpis["free_time_tone"]),
         ("Min Deadline Slack", kpis["slack_value"], kpis["slack_sub"], kpis["slack_tone"]),
         ("Financial Runway", kpis["runway_value"], kpis["runway_sub"], kpis["runway_tone"]),
     ]
@@ -804,9 +857,11 @@ def render_option_comparison(result: AgentDecisionResult) -> None:
             acad_tone = "tone-red"
 
         opp = compute_option_opportunity_cost(ev, evals)
-        caveats = result.option_caveats.get(ev.option.id, [])
-        if caveats and not is_rej:
-            badges += " " + status_badge_html("Needs coordination", "amber")
+        caveats, caveat_badge, _ = _filter_actionable_caveats(
+            result.option_caveats.get(ev.option.id, [])
+        )
+        if caveats and caveat_badge and not is_rej:
+            badges += " " + status_badge_html(caveat_badge, "amber")
         caveat_html = ""
         if caveats:
             caveat_html = (
@@ -1302,7 +1357,16 @@ def render_assumptions_tab(
             st.info("No assumption values were changed.")
             return
         try:
-            recalculated = recalculate_decision_with_assumptions(result, changed_list)
+            active_personal = state.get("ub_custom_profile")
+            recalculated = recalculate_decision_with_assumptions(
+                result,
+                changed_list,
+                personal_profile=(
+                    active_personal
+                    if isinstance(active_personal, PersonalProfileData)
+                    else None
+                ),
+            )
         except Exception as exc:
             st.error(f"Could not recalculate with those values: {exc}")
             return
@@ -1506,12 +1570,18 @@ def render_adaptive_recovery_section(state: MutableMapping[str, Any]) -> None:
         )
 
         if replan_clicked:
+            active_personal = state.get("ub_custom_profile")
             recovered = apply_recovery_replan(
                 base_result,
                 lost_minutes=total_lost,
                 additional_expense_pkr=int(extra_pkr),
                 disruption_reason=(
                     f"Lost {format_minutes(total_lost)} and added {format_pkr(int(extra_pkr))}"
+                ),
+                personal_profile=(
+                    active_personal
+                    if isinstance(active_personal, PersonalProfileData)
+                    else None
                 ),
             )
             state["ub_agent_result"] = recovered
@@ -1869,9 +1939,16 @@ def render_manual_fallback_panel(
             )
             for t in final_tasks
         ]
-        commitments = (
-            list(active_personal.fixed_commitments) if active_personal is not None else []
-        )
+        if active_personal is not None:
+            from core.timetable import build_effective_commitments
+
+            commitments = build_effective_commitments(
+                active_personal,
+                reference_time=now_pkt,
+                tasks=task_models,
+            )
+        else:
+            commitments = []
 
         manual_res = run_manual_fallback_plan(
             profile=active_profile,

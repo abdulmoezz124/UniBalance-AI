@@ -85,6 +85,7 @@ def format_pkt_datetime(dt: Optional[datetime], *, include_date: bool = True) ->
 def friendly_option_source(source: Optional[OptionSource]) -> str:
     """Human-readable label for option provenance."""
     mapping = {
+        OptionSource.USER_REQUEST: "User Provided",
         OptionSource.AI: "AI Proposal",
         OptionSource.AI_REVISION: "AI Revision",
         OptionSource.PYTHON_FALLBACK: "Python Fallback",
@@ -96,9 +97,9 @@ def friendly_option_source(source: Optional[OptionSource]) -> str:
 def friendly_assumption_source(source: AssumptionSource) -> str:
     """Human-readable label for assumption origin."""
     mapping = {
-        AssumptionSource.USER: "You stated",
-        AssumptionSource.PROFILE: "Profile default",
-        AssumptionSource.AI_ESTIMATE: "AI estimate",
+        AssumptionSource.USER: "User provided",
+        AssumptionSource.PROFILE: "Saved profile",
+        AssumptionSource.AI_ESTIMATE: "AI estimated",
         AssumptionSource.CALCULATED: "Calculated",
     }
     return mapping.get(source, source.value)
@@ -615,6 +616,92 @@ h1, h2, h3, h4 {
     font-weight: 700;
     color: #0F172A;
     margin: 0.85rem 0 0.55rem 0;
+}
+
+/* Today Dashboard & Eisenhower Priority Matrix */
+.ub-today-greet {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding: 0.45rem 0 0.55rem 0;
+    margin-bottom: 0.35rem;
+    border-bottom: 1px solid #E2E8F0;
+}
+.ub-today-sub {
+    font-size: 0.84rem;
+    color: #475569;
+    margin-top: 0.1rem;
+}
+.ub-next-list {
+    margin: 0.45rem 0 0 1.1rem;
+    padding: 0;
+    font-size: 0.84rem;
+    color: #334155;
+    line-height: 1.45;
+}
+.ub-next-list li {
+    margin-bottom: 0.2rem;
+}
+.ub-matrix-card {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-top: 3px solid #94A3B8;
+    border-radius: 10px;
+    padding: 0.75rem 0.85rem;
+    margin-bottom: 0.65rem;
+    min-height: 120px;
+}
+.ub-matrix-red { border-top-color: #DC2626; }
+.ub-matrix-green { border-top-color: #0D9488; }
+.ub-matrix-amber { border-top-color: #D97706; }
+.ub-matrix-neutral { border-top-color: #64748B; }
+.ub-matrix-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+    margin-bottom: 0.5rem;
+    flex-wrap: wrap;
+}
+.ub-matrix-title {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: #0F172A;
+}
+.ub-matrix-item {
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    padding: 0.45rem 0.6rem;
+    margin-bottom: 0.4rem;
+}
+.ub-matrix-item-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+    color: #0F172A;
+}
+.ub-matrix-item-top span {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #475569;
+    white-space: nowrap;
+}
+.ub-matrix-item-reason {
+    font-size: 0.77rem;
+    color: #475569;
+    margin-top: 0.15rem;
+    line-height: 1.35;
+}
+.ub-matrix-empty {
+    font-size: 0.8rem;
+    color: #64748B;
+    font-style: italic;
+    padding: 0.25rem 0;
 }
 
 /* Mobile responsiveness */

@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from core.engine import forecast_finances, schedule_tasks
 from core.schemas import (
     AcademicTask,
+    ActivityRecord,
     AwarePKTDatetime,
     DailyWindow,
     DecisionScenario,
@@ -24,6 +25,12 @@ from core.schemas import (
     FixedCommitment,
     PKT_TZ,
     StudentProfile,
+    TransactionRecord,
+    WeeklyTimetableRule,
+)
+from core.timetable import (
+    build_effective_commitments,
+    validate_weekly_timetable_rules,
 )
 
 CUSTOM_PROFILE_ID = "profile_custom_user"
@@ -54,6 +61,9 @@ class PersonalProfileData(BaseModel):
     financial_state: FinancialState
     tasks: list[AcademicTask] = Field(default_factory=list)
     fixed_commitments: list[FixedCommitment] = Field(default_factory=list)
+    weekly_timetable: list[WeeklyTimetableRule] = Field(default_factory=list)
+    activity_history: list[ActivityRecord] = Field(default_factory=list)
+    transaction_history: list[TransactionRecord] = Field(default_factory=list)
     bedtime_minute_of_day: int = Field(default=1410, ge=0, lt=1440)  # 23:30
     wake_minute_of_day: int = Field(default=390, ge=0, lt=1440)  # 06:30
     created_at: AwarePKTDatetime
@@ -67,6 +77,18 @@ class PersonalProfileData(BaseModel):
         comm_ids = [c.id for c in self.fixed_commitments]
         if len(comm_ids) != len(set(comm_ids)):
             raise ValueError("Fixed commitments must have unique IDs.")
+        tt_errors = validate_weekly_timetable_rules(
+            self.weekly_timetable,
+            protected_windows=self.profile.protected_windows,
+        )
+        if tt_errors:
+            raise ValueError(tt_errors[0])
+        activity_ids = [a.id for a in self.activity_history]
+        if len(activity_ids) != len(set(activity_ids)):
+            raise ValueError("Activity history records must have unique IDs.")
+        tx_ids = [tx.id for tx in self.transaction_history]
+        if len(tx_ids) != len(set(tx_ids)):
+            raise ValueError("Transaction history records must have unique IDs.")
         sleep_span = compute_sleep_duration_minutes(
             self.bedtime_minute_of_day, self.wake_minute_of_day
         )
@@ -179,6 +201,9 @@ def build_custom_profile(
     routine_windows: Optional[list[DailyWindow]] = None,
     tasks: Optional[list[AcademicTask]] = None,
     fixed_commitments: Optional[list[FixedCommitment]] = None,
+    weekly_timetable: Optional[list[WeeklyTimetableRule]] = None,
+    activity_history: Optional[list[ActivityRecord]] = None,
+    transaction_history: Optional[list[TransactionRecord]] = None,
     reference_time: Optional[datetime] = None,
     created_at: Optional[datetime] = None,
 ) -> PersonalProfileData:
@@ -251,6 +276,9 @@ def build_custom_profile(
             financial_state=fin_state,
             tasks=list(tasks or []),
             fixed_commitments=list(fixed_commitments or []),
+            weekly_timetable=list(weekly_timetable or []),
+            activity_history=list(activity_history or []),
+            transaction_history=list(transaction_history or []),
             bedtime_minute_of_day=bedtime_minute_of_day,
             wake_minute_of_day=wake_minute_of_day,
             created_at=created_pkt,
@@ -287,6 +315,17 @@ def export_profile_json(
         data=personal,
     )
     return json.dumps(doc.model_dump(mode="json"), indent=2, ensure_ascii=False)
+
+
+def check_profile_storage_capacity(
+    personal: PersonalProfileData,
+    *,
+    exported_at: Optional[datetime] = None,
+) -> tuple[bool, int, int]:
+    """Return (within_limit, serialized_utf8_bytes, max_bytes) for storage safety checks."""
+    payload = export_profile_json(personal, exported_at=exported_at)
+    size_bytes = len(payload.encode("utf-8"))
+    return (size_bytes <= MAX_PROFILE_UPLOAD_BYTES, size_bytes, MAX_PROFILE_UPLOAD_BYTES)
 
 
 def import_profile_json(raw_payload: bytes | str) -> PersonalProfileData:
@@ -380,11 +419,15 @@ def evaluate_custom_profile_baseline(
         personal.financial_state, proposed_optional_spending_pkr=0
     )
 
+    effective_commitments = build_effective_commitments(
+        personal,
+        reference_time=ref_pkt,
+    )
     _, task_outcomes, _, remaining_free_minutes, academic_feasible = schedule_tasks(
         ref_pkt,
         personal.profile,
         list(personal.tasks),
-        list(personal.fixed_commitments),
+        effective_commitments,
         option=None,
     )
     mandatory = [o for o in task_outcomes if o.mandatory]

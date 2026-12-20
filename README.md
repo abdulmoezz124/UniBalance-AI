@@ -2,224 +2,164 @@
 
 **See the consequences before you make the decision.**
 
-UniBalance AI is an intelligent student decision-making and digital wellbeing assistant designed for university students balancing tight budgets, approaching academic deadlines, fixed commitments, and protected rest.
+[Open the Streamlit app](https://unibalance-ai.streamlit.app/) · [Source code](https://github.com/abdulmoezz124/UniBalance-AI)
 
----
+A student gets back to the hostel at 4 PM with a quiz to prepare for, a programming assignment to finish and an invitation to play for two hours. Can everything fit before bedtime?
 
-## Problem & Solution
+UniBalance AI turns a spoken or typed question into a plan the student can check. It schedules work around classes, travel, meals and sleep, then shows how a choice affects deadlines and the money left until the next allowance.
 
-University students routinely face everyday trade-offs—whether to attend a social outing, buy study gear, or recover after an unexpected delay—without seeing the concrete downstream impact on upcoming deadlines or cash survival until their next allowance. Generic AI chatbots can suggest plans, but they frequently miscalculate budgets, ignore protected sleep, or overlook overlapping deadlines.
+Built for the Pak Angels Generative & Agentic AI Training Program, Cohort 12 Mid-Hackathon.
 
-**UniBalance AI separates creative reasoning from hard math:**
-- **Gemini** extracts structured facts from natural English and proposes three distinct, realistic alternatives.
-- **Python** independently computes every budget, schedule, deadline slack, protected sleep/commitment check, and verification decision.
-- **No AI claim is trusted blindly:** invalid proposals are rejected with exact expected-vs-proposed reasons, given at most one targeted AI revision round, and backed by a deterministic Python fallback.
+## Try the Hostel Evening demo
 
----
+Open **Try a Scenario** and choose **Hostel Evening**. The simulation runs in Python without a Gemini request.
 
-## Key Differentiators
+The student rests until 5 PM, has dinner from 8:30 to 9:10 PM and goes to bed at 11:30 PM. That leaves 350 minutes for study and gaming. Quiz preparation needs 90 minutes before 10 PM. Programming needs 180 minutes before bed.
 
-- **Independent Python Verification:** Recomputes all integer-PKR budgets, integer-minute `Asia/Karachi` schedules, overlaps, protected sleep/meals, and deadlines from authoritative inputs before marking any option **Verified**.
-- **Visible Verification Audit Log:** Surfaces every recorded stage—extraction, baseline math, AI proposals, rejections, AI revision, deterministic fallback, local assumption edits, and recovery replans—without fabricating events.
-- **Zero-API Assumption Editing ("What UniBalance understood"):** Users can correct any interpreted balance, daily expense, activity cost/duration, or task deadline (including AI-estimated or missing deadlines) and recalculate all options, charts, and recommendations locally with **0 Gemini calls**.
-- **Adaptive Disruption Recovery ("Plans changed?"):** Simulates unexpected lost time and extra expenses from the baseline plan without double-counting disruptions or inventing completed work, with one-click restoration.
-- **Offline Voice Input:** Native browser microphone recording transcribed on the application server with offline `faster-whisper` (`base`, CPU `int8`), populating an editable text box before any AI call is triggered.
+| Gaming time | Time left for work | Result |
+| --- | ---: | --- |
+| 2 hours | 230 min | 40 min short |
+| 1 hour 20 min | 270 min | Fits exactly |
+| 1 hour | 290 min | 20 min spare |
 
----
+Select **Try Recommended 1h** to see where the work fits, then restore the original plan. The 20-minute buffer gives the student room for an interruption.
 
-## Core Features
+The other demo scenarios explore different trade-offs.
 
-- **Voice & Text Input (`Record → Stop → Transcribe → Edit → Analyze`):** Works with voice or direct typing; Gemini is only called when the user explicitly clicks **Analyze Decision** (or **Run AI Analysis** on a demo).
-- **Recommended Decision & Executive KPIs:** Highlights the top verified balanced choice (rather than blindly defaulting to postponement when safe margins exist), conditional verification status, projected surplus/shortfall, available free time, minimum deadline slack, and financial runway.
-- **Side-by-Side Option Comparison:** Compares up to three alternatives with opportunity costs, provenance badges (*AI Proposal*, *AI Revision*, *Python Fallback*, *Demo Preset*), and explicit rejection reasons.
-- **Interactive Plotly Visuals:**
-  - **My Schedule:** `Asia/Karachi` (PKT) timeline handling overnight sleep/work blocks cleanly, plus chronological agenda and per-task deadline slack.
-  - **Financial Outlook:** Option balance comparison bar chart (highlighting shortfalls) and day-by-day projected cash runway.
-- **Personalized Student Profiles & Portable JSON Save/Load:** Students can create and edit their own personal profile (budget, daily essentials, allowance countdown, reserved dues, bedtime/wake-up sleep window, academic tasks, and fixed commitments) without registration or a database, download it as `unibalance_profile.json`, and re-upload it in a future session—with zero Gemini calls and complete isolation from synthetic demo profiles.
-- **One-Click Synthetic Demos:** Instant Python-only scenarios requiring no API key.
+| Scenario | Decision |
+| --- | --- |
+| Dinner vs Deadlines | Can Bilal afford dinner and still meet two deadlines? With Rs. 3,000 for five days at Rs. 500 per day, an Rs. 800 dinner leaves a Rs. 300 shortfall. |
+| Lost Three Hours | How can Ayesha recover after a transit delay with a case study due tonight and statistics homework due tomorrow? |
+| Purchase vs Financial Survival | Can Hamza buy Rs. 5,500 headphones and cover ten days of living costs plus Rs. 2,500 in reserved payments? |
 
----
+## Ask a question or record what happened
 
-## Architecture
+Record a short message in English and review the transcript, or type directly into the input box.
+
+| What you enter | What to select | What happens |
+| --- | --- | --- |
+| “Can I spend Rs. 350 on lunch?” | **Analyze Decision** | Compares possible outcomes. The saved balance stays unchanged. |
+| “I spent Rs. 350 on lunch.” | **Preview Update** | Shows the proposed expense. Review the amount and category, then confirm once to save. |
+| A transport expense of Rs. 100 | **My Spending** → **Log Expense** | Adds a manual transaction to the same spending history. |
+
+For a sample profile with Rs. 5,000, seven days of essentials at Rs. 600 per day and Rs. 300 reserved, the starting surplus is Rs. 500. After both expenses, **My Spending** shows two entries totaling Rs. 450. The account balance is Rs. 4,550 and the surplus is Rs. 50.
+
+**Preview Update** handles one change at a time. You can also log an activity, create a task, change its priority, record study progress, add income or correct the balance. Check the preview before confirming.
+
+## How planning works
+
+1. **Capture the request.** The Streamlit server transcribes speech with faster-whisper on CPU. The student can correct the text before submitting it.
+2. **Extract the constraints.** Gemini converts the request into structured fields. Pydantic validates the data. Missing details can be supplied through **Edit Assumptions**.
+3. **Calculate a baseline.** Python expands recurring classes and commutes, protects fixed commitments and sleep, schedules tasks by earliest deadline and calculates the budget.
+4. **Compare alternatives.** Gemini proposes three options. Python independently checks the time and cost claims. The app can request one revision and use a deterministic fallback where possible.
+5. **Inspect and adjust.** Open **Verification Audit** to see why an option passed or failed. Change assumptions and recalculate locally without another Gemini request, or replan after losing time or money.
+
+A verified option satisfies the modeled checks for the supplied inputs. Review estimated prices, durations and dates before relying on a recommendation. The scheduler does not guarantee an optimal arrangement for every fragmented day.
+
+### Decision and update paths
 
 ```mermaid
 flowchart TD
-    U["Student Input (Voice or Text)"] --> V["Offline Whisper Service (faster-whisper base CPU)"]
-    V --> E["Editable Decision Text (Streamlit Session State)"]
-    U --> E
-    E -->|"Explicit Analyze Click"| A["Stage A: Gemini Structured Extraction"]
-    A -->|"Explicit User > Profile > AI Estimate"| B["Stage B: Python Baseline Constraints (PKR & PKT Minutes)"]
-    B --> C["Stage C: Gemini Proposes 3 Distinct Options"]
-    C --> D["Stage D: Independent Python Engine & Verifier"]
-    D -->|"Repairable Rejection"| R["Stage E: Max 1 Combined AI Revision Call"]
-    R --> D2["Independent Python Reverification"]
-    D -->|"All Valid"| K["Balanced Deterministic Ranking & Dashboard"]
-    D2 -->|"Verified"| K
-    D2 -->|"Still Invalid"| F["Stage F: Deterministic Python Fallback"]
-    F --> K
-    K -->|"Edit Assumptions / Plans Changed? (0 AI Calls)"| L["Local Python Recalculation & Recovery"]
-    L --> K
+    V["Voice recording"] --> W["Server transcription"]
+    W --> T["Editable text"]
+    K["Typed input"] --> T
+    T --> A["Analyze Decision"]
+    T --> U["Preview Update"]
+    U --> Q["Review proposed change"]
+    Q -->|Confirm| S["Update profile and history"]
+    A --> E["Gemini extracts details"]
+    E --> B["Python calculates the baseline"]
+    B --> G["Gemini proposes options"]
+    G --> P["Python checks each option"]
+    P -->|Verified| D["Show comparison and audit"]
+    P -->|Repairable| R["One Gemini revision"]
+    R --> H["Python checks again"]
+    H -->|Verified| D
+    H -->|Still invalid| F["Try a Python fallback"]
+    F --> D
+    D --> L["Edit assumptions or simulate a disruption"]
+    L --> M["Recalculate in Python"]
+    M --> D
 ```
 
----
+The audit identifies proposal sources and explains rejections. For example, a meal can fit the budget while the proposed plan fails a time check. Compare the expected and proposed minutes before using that option.
 
-## Technology Stack
+## Everyday use
 
-| Layer | Technology |
-| :--- | :--- |
-| **Language & Runtime** | Python 3.12 |
-| **Web UI & Visuals** | Streamlit (`st.audio_input`, `st.session_state`), Plotly, Pandas |
-| **Data Validation** | Pydantic v2 (`Asia/Karachi` timezone-aware datetimes, integer minutes, integer PKR) |
-| **AI SDK & Models** | Official `google-genai` SDK (`gemini-3.5-flash-lite` primary, `gemini-3.6-flash` fallback) |
-| **Offline Speech-to-Text** | `faster-whisper` (`base`, CPU `int8`), in-memory PyAV (`av`) & NumPy PCM decoding |
-| **Testing** | `pytest`, Streamlit `AppTest` |
+- **Today** shows the next action, productive time, pending workload, deadlines at risk and a priority matrix.
+- **Weekly Timetable** supports recurring classes and commutes alongside one-off events. The weekday preset reserves 8:30 AM–3:30 PM for classes and 3:30–4 PM for transport, Monday through Friday.
+- **My Activity & Insights** uses up to ten recent comparable logs. With at least three samples, it suggests the median duration rounded up to five minutes. The student decides whether to change the routine.
+- **My Spending** groups expenses by category for today, the last seven days or the current month. Balance corrections are excluded from cash flow.
 
----
+Times use Asia/Karachi (PKT). Weekly rules must start and end on the same day. If a meal overlaps a class, adjust the meal window or split the class around the break.
 
-## Project Structure
+## Run locally
 
-```text
-UniBalance-AI/
-├── app.py                   # Streamlit entry point
-├── core/
-│   ├── schemas.py           # Pydantic v2 domain models & validators
-│   ├── profiles.py          # Personal student profile models, baseline math & portable JSON I/O
-│   ├── engine.py            # Deterministic EDF scheduler, finance & recovery engine
-│   ├── verifier.py          # Independent plan verifier & deterministic fallback
-│   └── agent.py             # Stages A-F orchestration, ranking & zero-API recalculation
-├── services/
-│   ├── gemini_service.py    # Lazy google-genai client, bounded fallback & telemetry
-│   └── voice_service.py     # Lazy offline faster-whisper service (in-memory decode)
-├── ui/
-│   ├── dashboard.py         # KPIs, option cards, Plotly charts, assumptions, audit, recovery
-│   ├── profile_manager.py   # Custom profile create/edit/load/download UI & session helpers
-│   ├── voice_input.py       # Voice/text controls, profile selector & session-state helpers
-│   └── styles.py            # Light SaaS theme CSS, HTML escaping & formatters
-├── data/
-│   ├── profiles.json        # Three anonymized synthetic Pakistani student profiles
-│   └── scenarios.json       # Three relative-date demo scenarios
-├── tests/                   # Automated unit, verification, agent, voice & AppTest suites
-├── .streamlit/config.toml   # Light theme & headless server configuration
-├── requirements.txt         # Cross-platform runtime dependencies
-└── requirements-dev.txt     # Development & testing dependencies (pytest)
-```
+Use Git and Python 3.12. For a fresh checkout, run the commands for your operating system. For an existing checkout, start in the project root and reuse your virtual environment.
 
----
-
-## Local Installation & Execution
-
-### Prerequisites
-- Python **3.12** (3.11+ compatible)
-- Git
-
-### Windows (PowerShell)
+### Windows PowerShell
 
 ```powershell
-git clone <repository-url>
-cd UniBalance-AI
-
-# Create and activate virtual environment
+git clone https://github.com/abdulmoezz124/UniBalance-AI.git
+Set-Location UniBalance-AI
 py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-# Install runtime and test dependencies
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-
-# Configure local environment variables (optional for Python-only demos)
-Copy-Item .env.example .env
-# Edit .env and add your GEMINI_API_KEY
-
-# Launch Streamlit
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-### Linux / macOS
+### Linux or macOS
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/abdulmoezz124/UniBalance-AI.git
 cd UniBalance-AI
-
 python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements-dev.txt
-
-cp .env.example .env
-# Edit .env and add your GEMINI_API_KEY
-
-python -m streamlit run app.py
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m streamlit run app.py
 ```
 
----
+Open [localhost:8501](http://localhost:8501) and try the Python-only demo without an API key. Microphone input requires browser permission. The first transcription may download the speech model and take longer. You can also type your request.
 
-## Environment Variables
+### Configure live AI
 
-Copy `.env.example` to `.env` for local development (never commit `.env`):
+For local development, copy `.env.example` to `.env` if you do not already have a local configuration. Set `GEMINI_API_KEY` privately and restart Streamlit. The optional `GEMINI_MODELS` variable accepts a comma-separated list in priority order. The project's configured order is `gemini-3.5-flash-lite`, then `gemini-3.6-flash`. Live results depend on network access, model availability and quota.
 
-```env
-# Required for live Gemini extraction and AI option proposals
-GEMINI_API_KEY=
+For Streamlit Community Cloud, use the GitHub repository's `main` branch, entry point `app.py`, Python 3.12 and runtime dependencies in `requirements.txt`. Set the API key through the app's **Secrets** settings. Keep keys, `.env`, `.streamlit/secrets.toml`, virtual environments, model weights and personal backups out of Git.
 
-# Optional comma-separated model priority override
-# GEMINI_MODELS=gemini-3.5-flash-lite,gemini-3.6-flash
-```
+## Test the build
 
-Without `GEMINI_API_KEY`, all three one-click demo scenarios, local assumption editing, financial/schedule charts, verification audit, and disruption recovery remain fully functional in Python-only mode.
-
----
-
-## Streamlit Community Cloud Deployment
-
-1. Push the repository to GitHub (confirm `.env`, `.streamlit/secrets.toml`, `.venv/`, and model weights are not tracked).
-2. In **Streamlit Community Cloud**, create a new app pointing to:
-   - **Main file path:** `app.py`
-   - **Python version:** `3.12`
-   - **Dependencies:** automatically installed from `requirements.txt` (no `packages.txt` is required for standard Linux `x86_64` wheels, as `av` bundles its media libraries).
-3. In **App Settings → Secrets**, add:
-
-```toml
-GEMINI_API_KEY = "your-gemini-api-key-here"
-# Optional:
-# GEMINI_MODELS = "gemini-3.5-flash-lite,gemini-3.6-flash"
-```
-
----
-
-## Demo Scenarios
-
-All demo scenarios use anonymized synthetic Pakistani student profiles with relative dates resolved dynamically in `Asia/Karachi` time:
-
-1. **Dinner vs Deadlines** (*Bilal Ahmed · Hostel Student, Lahore*): Rs. 3,000 for 5 days (Rs. 500/day essentials), two upcoming deadlines, comparing a Rs. 800 full dinner (Rs. 300 shortfall + deadline conflict), a Rs. 400 shorter dinner (Rs. 100 surplus, feasible), and postponement (Rs. 500 surplus).
-2. **Lost Three Hours** (*Ayesha Tariq · Day Scholar, Islamabad*): Three hours lost to transit delays with a case study due tonight and statistics homework due tomorrow morning.
-3. **Purchase vs Financial Survival** (*Hamza Raza · Freelancer Student, Karachi*): Evaluating Rs. 5,500 headphones against 10 days of living costs and Rs. 2,500 in reserved upcoming dues versus budget earphones or postponement.
-
----
-
-## Testing
-
-Automated tests run completely offline using mocked Gemini and Whisper dependencies plus Streamlit `AppTest` (zero live API calls):
+Run the offline suite from the repository root in PowerShell.
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pip check
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
----
+The weekly timetable build passed 164 offline tests locally. To check a deployment, repeat the Hostel Evening demo and the two-expense example with a disposable profile. With **Remember me on this device** enabled, refresh the page and confirm that both entries appear exactly once. Check live Gemini access separately in **Verification Audit**.
 
-## Privacy, Limitations & Future Roadmap
+## Privacy and storage
 
-### Privacy & Data Handling
-- **Voice transcription:** English recordings are decoded in memory and transcribed on the application server using offline `faster-whisper` (`base`, CPU). Audio is never permanently stored on disk and never sent to Gemini or external speech APIs.
-- **AI processing:** Only the final text explicitly submitted via **Analyze Decision** (or **Run AI Analysis**) is sent to the Gemini API.
-- **Custom profiles & portable JSON:** Personal profiles live only in your active browser session (`st.session_state`) and are never written to the repository, server disk, or a shared database. Use **Download Profile** to save a local `unibalance_profile.json` copy (strictly versioned, Pydantic-validated, containing no API keys, audio, or AI responses) and **Load Profile** to restore it later. Because the exported JSON file contains your personal finances and schedule, keep it private.
-- **Session isolation:** Custom profiles, transcripts, recordings, and decision results stay isolated in per-user `st.session_state` (only the read-only Whisper model resource is shared via `@st.cache_resource`).
+- Audio is processed on the machine running Streamlit. On the hosted app, that machine is the remote server. Decision analysis and update parsing can send submitted text and relevant planning context to Gemini. Use synthetic data for demonstrations.
+- Enable **Remember me on this device** only in a trusted browser. Clearing browser data can erase the saved profile. Localhost and the hosted app use separate storage.
+- Use **Download Backup** and **Restore Backup** to transfer a profile. The JSON 1.0 backup can include finances, schedules and activity history. Keep it private. The upload limit is 256 KB. Use **Forget This Device** to remove the browser copy.
+- The app uses recorded activities and transactions. It has no automatic screen monitoring, bank connection or cross-device account sync.
 
-### Current Limitations
-- **Session-only persistence:** Without a login or database, closing or refreshing the browser session clears your in-memory custom profile unless you downloaded `unibalance_profile.json`.
-- **English only:** Voice transcription and extraction currently target English input.
-- **Greedy EDF scheduling:** Earliest Deadline First is exact for freely splittable tasks, but with non-splittable tasks or chunk constraints it acts as a fast deterministic heuristic rather than an NP-hard bin-packing solver; it reports unplaceable tasks honestly instead of fabricating feasibility.
-- **Cloud voice latency & memory:** On constrained free-tier cloud containers (~1 GB RAM), the first voice transcription downloads and loads the `faster-whisper` `base` model on CPU; text input remains fully usable if Whisper is unavailable or memory-constrained.
+## Technical overview
 
-### Future Roadmap
-- Bilingual Urdu / Roman Urdu voice and text support.
-- Calendar import (ICS / Google Calendar) and persistent user profiles with opt-in storage.
-- Mobile companion API backed by the Streamlit-independent `core/` engine.
+The app uses Python 3.12, Streamlit, Plotly, Pandas and Pydantic v2. The Gemini integration uses the `google-genai` SDK. Voice transcription uses `faster-whisper` with the base model on CPU in `int8` mode. Time calculations use integer minutes and financial calculations use whole Pakistani rupees.
+
+| Path | Responsibility |
+| --- | --- |
+| `app.py` | Streamlit entry point |
+| `core/schemas.py`, `core/profiles.py` | Input validation, profile data and JSON backups |
+| `core/engine.py`, `core/verifier.py`, `core/agent.py` | Scheduling, cash forecasts, AI coordination, verification and recovery |
+| `core/daily_planner.py`, `core/timetable.py` | Daily planning and expansion of weekly commitments into dated events |
+| `core/voice_commands.py`, `core/behavior_learning.py`, `core/spending_analytics.py` | Update previews, routine suggestions and transaction summaries |
+| `services/` | Gemini client, speech processing and browser storage |
+| `ui/` | Dashboard, profile editor, voice input, charts and activity views |
+| `data/` | Synthetic profiles and demo scenarios |
+| `tests/` | Unit, regression and Streamlit AppTest coverage |
+
+## Roadmap
+
+Possible extensions include Urdu and Roman Urdu input, calendar import and a mobile companion. The current prototype targets English input in the browser.

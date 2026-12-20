@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timedelta
+import difflib
 from enum import Enum
 import re
 import time
@@ -35,6 +36,10 @@ from core.engine import (
     subtract_intervals,
 )
 from core.profiles import PersonalProfileData
+from core.timetable import (
+    build_effective_commitments,
+    deduplicate_commitments,
+)
 from core.schemas import (
     AcademicTask,
     Assumption,
@@ -52,7 +57,10 @@ from core.schemas import (
     StudentProfile,
     VerificationStatus,
 )
-from core.verifier import generate_deterministic_fallback
+from core.verifier import (
+    generate_deterministic_fallback,
+    generate_deterministic_fallback_options,
+)
 from services.gemini_service import (
     AIProposalOption,
     AIRevisedOption,
@@ -86,6 +94,7 @@ RANKING_CRITERIA_DOCS: list[str] = [
 class OptionSource(str, Enum):
     """Provenance of each evaluated option for UI transparency and audit logs."""
 
+    USER_REQUEST = "user_request"
     AI = "ai"
     AI_REVISION = "ai_revision"
     PYTHON_FALLBACK = "python_fallback"
@@ -254,23 +263,261 @@ def _format_minute_of_day(minute_of_day: int) -> str:
 def _profile_to_extraction_context(
     profile: StudentProfile,
     personal_profile: Optional[PersonalProfileData] = None,
+    reference_time: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """Minimal profile context needed during Stage A extraction (avoids redundant payload)."""
+    """Authoritative compact profile context for Stage A extraction."""
     ctx: dict[str, Any] = {
         "city": profile.city,
         "student_type": profile.student_type,
         "default_daily_essential_pkr": profile.default_daily_essential_pkr,
+        "min_sleep_minutes": profile.min_sleep_minutes,
+        "protected_windows": [
+            {
+                "label": w.label,
+                "category": w.category,
+                "start": _format_minute_of_day(w.start_minute_of_day),
+                "duration_min": w.duration_minutes,
+            }
+            for w in profile.protected_windows
+        ],
     }
     if personal_profile is not None:
         fs = personal_profile.financial_state
-        ctx["saved_profile_defaults"] = {
+        ref_ctx = reference_time if reference_time is not None else datetime.now(PKT_TZ).replace(second=0, microsecond=0)
+        eff_comms = build_effective_commitments(
+            personal_profile,
+            reference_time=ref_ctx,
+        )
+        ctx["saved_profile"] = {
             "balance_pkr": fs.current_balance_pkr,
             "days_until_allowance": fs.days_until_allowance,
             "daily_essential_pkr": fs.essential_daily_expense_pkr,
             "reserved_pkr": fs.reserved_upcoming_payments_pkr,
-            "saved_task_titles": [t.title for t in personal_profile.tasks],
+            "tasks": [
+                {
+                    "id": t.id,
+                    "title": t.title,
+                    "remaining_minutes": t.remaining_minutes,
+                    "deadline_iso": t.deadline.astimezone(PKT_TZ).isoformat(),
+                }
+                for t in personal_profile.tasks
+            ],
+            "fixed_commitments": [
+                {
+                    "title": c.title,
+                    "category": c.category.value,
+                    "start_iso": c.start_time.astimezone(PKT_TZ).isoformat(),
+                    "end_iso": c.end_time.astimezone(PKT_TZ).isoformat(),
+                }
+                for c in eff_comms
+            ],
         }
     return ctx
+
+
+_SMALL_NUMBER_WORDS: dict[int, tuple[str, ...]] = {
+    0: ("zero", "none", "no"),
+    1: ("one", "a ", "single"),
+    2: ("two",),
+    3: ("three",),
+    4: ("four",),
+    5: ("five",),
+    6: ("six",),
+    7: ("seven", "a week", "one week"),
+    8: ("eight",),
+    9: ("nine",),
+    10: ("ten",),
+    12: ("twelve",),
+    14: ("fourteen", "two weeks"),
+    15: ("fifteen",),
+    20: ("twenty",),
+    30: ("thirty", "a month", "one month"),
+}
+
+_GENERIC_TASK_TOKENS: frozenset[str] = frozenset(
+    {
+        "assignment",
+        "assignments",
+        "assistant",
+        "project",
+        "homework",
+        "course",
+        "class",
+        "study",
+        "paper",
+        "report",
+        "exam",
+        "quiz",
+        "task",
+        "tasks",
+        "work",
+        "prep",
+        "preparation",
+        "submission",
+        "deadline",
+        "final",
+        "midterm",
+    }
+)
+
+
+_CLOCK_TIME_RE = re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b", re.IGNORECASE)
+
+
+def _strip_clock_times(text: str) -> str:
+    """Remove clock expressions like '7 PM' or '9:30 AM' so clock hours never mimic money or days."""
+    return _CLOCK_TIME_RE.sub(" ", text)
+
+
+def _text_explicitly_mentions_number(user_text: str, value: int) -> bool:
+    """Return True if `user_text` explicitly states `value` (excluding clock times like '7 PM')."""
+    if not user_text or not user_text.strip():
+        return True
+    low = _strip_clock_times(user_text).lower()
+    if re.search(rf"(?<!\d){value}(?!\d)", low):
+        return True
+    comma_fmt = f"{value:,}"
+    if comma_fmt != str(value) and re.search(rf"(?<!\d){re.escape(comma_fmt)}(?!\d)", low):
+        return True
+    if value >= 1000 and value % 100 == 0:
+        k_val = value / 1000.0
+        k_str = str(int(k_val)) if k_val.is_integer() else f"{k_val:g}"
+        if re.search(rf"(?<!\d){re.escape(k_str)}\s*k\b", low):
+            return True
+    for word in _SMALL_NUMBER_WORDS.get(value, ()):
+        if re.search(rf"\b{re.escape(word.strip())}\b", low):
+            return True
+    return False
+
+
+def _text_explicitly_mentions_days(user_text: str, days: int) -> bool:
+    """Return True if `user_text` explicitly states a day/week horizon matching `days`."""
+    if not user_text or not user_text.strip():
+        return True
+    low = _strip_clock_times(user_text).lower()
+    has_day_unit = bool(
+        re.search(r"\b(?:day|days|week|weeks|month|months|allowance|payday|remaining|left)\b", low)
+    )
+    if not has_day_unit:
+        return False
+    return _text_explicitly_mentions_number(low, days)
+
+
+def _text_explicitly_mentions_duration(user_text: str, minutes: int) -> bool:
+    """Return True if `user_text` mentions a duration matching `minutes` (in mins or hours)."""
+    if not user_text or not user_text.strip():
+        return True
+    low = user_text.lower()
+    if _text_explicitly_mentions_number(low, minutes) and re.search(r"\b(?:min|mins|minute|minutes)\b", low):
+        return True
+    if minutes % 60 == 0:
+        hrs = minutes // 60
+        if _text_explicitly_mentions_number(low, hrs) and re.search(r"\b(?:h|hr|hrs|hour|hours)\b", low):
+            return True
+    if minutes % 30 == 0 and minutes % 60 != 0:
+        hrs_half = minutes / 60.0
+        if f"{hrs_half:g}" in low and re.search(r"\b(?:h|hr|hrs|hour|hours)\b", low):
+            return True
+    return False
+
+
+def _match_saved_task(
+    raw_title: str,
+    saved_tasks: list[AcademicTask],
+    already_matched_ids: set[str],
+) -> Optional[AcademicTask]:
+    """Match an extracted task title against saved personal profile tasks to prevent duplication."""
+    clean_raw = re.sub(r"\s+", " ", raw_title.strip().lower())
+    if not clean_raw:
+        return None
+    raw_tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", clean_raw)
+        if len(tok) >= 4 and tok not in _GENERIC_TASK_TOKENS
+    }
+
+    best_match: Optional[AcademicTask] = None
+    best_score = 0.0
+    for st in saved_tasks:
+        if st.id in already_matched_ids:
+            continue
+        clean_saved = re.sub(r"\s+", " ", st.title.strip().lower())
+        if clean_raw == clean_saved:
+            return st
+        if clean_raw in clean_saved or clean_saved in clean_raw:
+            return st
+        ratio = difflib.SequenceMatcher(None, clean_raw, clean_saved).ratio()
+        saved_tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", clean_saved)
+            if len(tok) >= 4 and tok not in _GENERIC_TASK_TOKENS
+        }
+        shared_domain = raw_tokens & saved_tokens
+        score = ratio + (0.25 if shared_domain else 0.0)
+        if (ratio >= 0.72 or (shared_domain and ratio >= 0.45)) and score > best_score:
+            best_score = score
+            best_match = st
+    return best_match
+
+
+def _is_missing_item_already_resolved(
+    text: str,
+    *,
+    has_balance: bool,
+    has_days: bool,
+    has_daily_essential: bool,
+    has_reserved: bool,
+    has_tasks: bool,
+    has_sleep: bool,
+    unresolved_task_titles: list[str],
+) -> bool:
+    """Reconcile AI missing-info/clarification text against already-known structured data.
+
+    Never suppresses genuine missing details (such as an unresolved newly mentioned task,
+    an unquantified expense/activity cost, or an explicit contradiction).
+    """
+    low = text.strip().lower()
+    if not low:
+        return True
+
+    # Never suppress a question that specifically refers to an unresolved task
+    for ut in unresolved_task_titles:
+        if ut and ut.lower() in low:
+            return False
+
+    # Contradiction / ambiguity markers should never be silently suppressed
+    if any(kw in low for kw in ("contradict", "conflict", "which one", "clarify whether")):
+        return False
+
+    if has_daily_essential and "essential" in low and ("daily" in low or "expense" in low or "living" in low):
+        return True
+    if has_balance and any(kw in low for kw in ("balance", "how much money", "available money", "available fund", "current budget", "cash available")):
+        return True
+    if has_days and any(kw in low for kw in ("days until", "next allowance", "allowance horizon", "days remain", "how many days")):
+        return True
+    if has_reserved and any(kw in low for kw in ("reserved expense", "reserved payment", "upcoming bill", "upcoming fee")):
+        return True
+    if has_sleep and any(kw in low for kw in ("sleep schedule", "bedtime", "wake-up", "sleep hours")):
+        return True
+    if has_tasks and any(
+        kw in low
+        for kw in (
+            "pending assignment",
+            "any assignment",
+            "academic assignment",
+            "pending deadline",
+            "academic deadline",
+            "upcoming assignment",
+            "any upcoming deadline",
+            "pending task",
+            "coursework",
+            "homework",
+        )
+    ):
+        # Only suppress generic "do you have assignments/deadlines?" if not asking about a specific missing duration
+        if not any(kw in low for kw in ("how long", "how many minutes", "how many hours", "duration", "effort")):
+            return True
+    return False
 
 
 def _record_gemini_metrics(
@@ -328,6 +575,7 @@ def _build_scenario_from_extraction(
     reference_time: datetime,
     existing_commitments: Optional[list[FixedCommitment]] = None,
     personal_profile: Optional[PersonalProfileData] = None,
+    user_text: str = "",
 ) -> tuple[
     Optional[DecisionScenario],
     Optional[DecisionOption],
@@ -380,7 +628,13 @@ def _build_scenario_from_extraction(
 
     if extracted.available_balance_pkr is not None:
         balance: Optional[int] = extracted.available_balance_pkr
-        balance_from_profile = False
+        echoed_saved_bal = (
+            saved_fs is not None
+            and balance == saved_fs.current_balance_pkr
+            and bool(user_text.strip())
+            and not _text_explicitly_mentions_number(user_text, saved_fs.current_balance_pkr)
+        )
+        balance_from_profile = echoed_saved_bal
     elif saved_fs is not None:
         balance = saved_fs.current_balance_pkr
         balance_from_profile = True
@@ -412,7 +666,13 @@ def _build_scenario_from_extraction(
 
     if extracted.days_until_allowance is not None:
         days: Optional[int] = extracted.days_until_allowance
-        days_from_profile = False
+        echoed_saved_days = (
+            saved_fs is not None
+            and days == saved_fs.days_until_allowance
+            and bool(user_text.strip())
+            and not _text_explicitly_mentions_days(user_text, saved_fs.days_until_allowance)
+        )
+        days_from_profile = echoed_saved_days
     elif saved_fs is not None:
         days = saved_fs.days_until_allowance
         days_from_profile = True
@@ -444,14 +704,24 @@ def _build_scenario_from_extraction(
 
     if extracted.essential_daily_expense_pkr is not None and extracted.essential_daily_expense_pkr >= 0:
         daily_essential = extracted.essential_daily_expense_pkr
+        echoed_saved_daily = (
+            saved_fs is not None
+            and daily_essential == saved_fs.essential_daily_expense_pkr
+            and bool(user_text.strip())
+            and not _text_explicitly_mentions_number(user_text, saved_fs.essential_daily_expense_pkr)
+        )
         _add_assumption(
             aid="asm_daily_essential",
             key="financial.essential_daily_expense_pkr",
             label="Essential Daily Living Expense",
             value=daily_essential,
             unit="PKR",
-            source=AssumptionSource.USER,
-            justification="Explicitly stated by the student (overrides profile default).",
+            source=AssumptionSource.PROFILE if echoed_saved_daily else AssumptionSource.USER,
+            justification=(
+                f"Loaded from {profile.name}'s saved profile."
+                if echoed_saved_daily
+                else "Explicitly stated by the student (overrides profile default)."
+            ),
             requires_confirmation=False,
         )
     else:
@@ -477,7 +747,14 @@ def _build_scenario_from_extraction(
 
     if extracted.reserved_upcoming_payments_pkr is not None:
         reserved_base = max(0, extracted.reserved_upcoming_payments_pkr)
-        reserved_from_profile = False
+        echoed_saved_res = (
+            saved_fs is not None
+            and reserved_base == saved_fs.reserved_upcoming_payments_pkr
+            and saved_fs.reserved_upcoming_payments_pkr > 0
+            and bool(user_text.strip())
+            and not _text_explicitly_mentions_number(user_text, saved_fs.reserved_upcoming_payments_pkr)
+        )
+        reserved_from_profile = echoed_saved_res
     elif saved_fs is not None:
         reserved_base = max(0, saved_fs.reserved_upcoming_payments_pkr)
         reserved_from_profile = saved_fs.reserved_upcoming_payments_pkr > 0
@@ -510,64 +787,26 @@ def _build_scenario_from_extraction(
             requires_confirmation=False,
         )
 
-    # 2. Tasks — merge saved personal profile tasks with extracted tasks (user text overrides matching title)
+    # 2. Tasks — reconcile extracted tasks against saved personal profile tasks without duplication
     tasks: list[AcademicTask] = []
     draft_tasks: list[dict[str, Any]] = []
     used_task_ids: set[str] = set()
     matched_ai_assumption_indices: set[int] = set()
-
-    extracted_task_titles = {
-        raw_task.title.strip().lower()
-        for raw_task in extracted.tasks
-        if raw_task.title.strip()
-    }
-    if personal_profile is not None:
-        for saved_task in personal_profile.tasks:
-            if saved_task.title.strip().lower() in extracted_task_titles:
-                # Student explicitly updated or re-stated this task in decision text
-                continue
-            saved_tid = _ensure_unique_id(saved_task.id, used_task_ids)
-            task_copy = saved_task.model_copy(update={"id": saved_tid})
-            tasks.append(task_copy)
-            draft_tasks.append(
-                {
-                    "id": task_copy.id,
-                    "title": task_copy.title,
-                    "course": task_copy.course,
-                    "total_duration_minutes": task_copy.total_duration_minutes,
-                    "completed_minutes": task_copy.completed_minutes,
-                    "deadline": task_copy.deadline.isoformat(),
-                    "mandatory": task_copy.mandatory,
-                    "splittable": task_copy.splittable,
-                    "min_chunk_minutes": task_copy.min_chunk_minutes,
-                    "priority": task_copy.priority,
-                }
-            )
-            _add_assumption(
-                aid=f"asm_{task_copy.id}_dur",
-                key=f"task.{task_copy.id}.remaining_minutes",
-                label=f"{task_copy.title} Remaining Effort",
-                value=task_copy.remaining_minutes,
-                unit="minutes",
-                source=AssumptionSource.PROFILE,
-                justification=f"Loaded from {profile.name}'s saved profile.",
-                requires_confirmation=False,
-            )
-            _add_assumption(
-                aid=f"asm_{task_copy.id}_deadline",
-                key=f"task.{task_copy.id}.deadline",
-                label=f"{task_copy.title} Deadline",
-                value=task_copy.deadline.isoformat(),
-                unit="PKT ISO-8601",
-                source=AssumptionSource.PROFILE,
-                justification=f"Saved deadline from {profile.name}'s profile.",
-                requires_confirmation=False,
-            )
+    matched_saved_task_ids: set[str] = set()
+    unresolved_task_titles: list[str] = []
+    saved_tasks = list(personal_profile.tasks) if personal_profile is not None else []
 
     for idx, raw_task in enumerate(extracted.tasks, start=1):
-        task_id = _ensure_unique_id(_slugify(raw_task.title, "task", idx), used_task_ids)
         title_clean = raw_task.title.strip()
         zero_based = idx - 1
+        matched_saved = _match_saved_task(title_clean, saved_tasks, matched_saved_task_ids)
+        if matched_saved is not None:
+            matched_saved_task_ids.add(matched_saved.id)
+            task_id = _ensure_unique_id(matched_saved.id, used_task_ids)
+            resolved_title = matched_saved.title
+        else:
+            task_id = _ensure_unique_id(_slugify(title_clean, "task", idx), used_task_ids)
+            resolved_title = title_clean
 
         # Match any AI-generated assumption referring to this task's deadline
         matched_deadline_asm = None
@@ -590,61 +829,108 @@ def _build_scenario_from_extraction(
                 matched_ai_assumption_indices.add(ai_idx)
                 break
 
-        has_valid_dur = raw_task.remaining_minutes is not None and raw_task.remaining_minutes > 0
+        # Duration precedence: explicit user duration > saved profile task remaining_minutes
+        raw_dur = raw_task.remaining_minutes if (raw_task.remaining_minutes is not None and raw_task.remaining_minutes > 0) else None
+        if raw_dur is not None:
+            echoed_saved_dur = (
+                matched_saved is not None
+                and raw_dur == matched_saved.remaining_minutes
+                and bool(user_text.strip())
+                and not _text_explicitly_mentions_duration(user_text, raw_dur)
+            )
+            resolved_dur: Optional[int] = raw_dur
+            dur_source = AssumptionSource.PROFILE if echoed_saved_dur else AssumptionSource.USER
+            dur_just = (
+                f"Loaded from {profile.name}'s saved profile."
+                if echoed_saved_dur
+                else "Task effort extracted from student input."
+            )
+        elif matched_saved is not None:
+            resolved_dur = matched_saved.remaining_minutes
+            dur_source = AssumptionSource.PROFILE
+            dur_just = f"Preserved from {profile.name}'s saved profile."
+        else:
+            resolved_dur = None
+            dur_source = AssumptionSource.USER
+            dur_just = ""
+
+        has_valid_dur = resolved_dur is not None and resolved_dur > 0
         if not has_valid_dur:
-            missing_info.append(f"remaining duration for '{title_clean}'")
+            unresolved_task_titles.append(resolved_title)
+            missing_info.append(f"remaining duration for '{resolved_title}'")
             questions.append(
-                f"Roughly how many minutes do you need to finish '{title_clean}'?"
+                f"Roughly how many minutes do you need to finish '{resolved_title}'?"
             )
 
-        deadline_dt = _parse_pkt_iso(raw_task.deadline_iso)
+        # Deadline precedence: explicit user clock deadline > saved profile task deadline > AI fuzzy estimate
+        raw_dl_dt = _parse_pkt_iso(raw_task.deadline_iso)
+        raw_dl_is_fuzzy = (
+            (
+                matched_deadline_asm is not None
+                and (
+                    matched_deadline_asm.source == "ai_estimate"
+                    or matched_deadline_asm.requires_confirmation
+                )
+            )
+            or _is_fuzzy_deadline_phrase(raw_task.deadline_text)
+        )
+
+        if matched_saved is not None and (
+            raw_dl_dt is None
+            or raw_dl_is_fuzzy
+            or raw_dl_dt == matched_saved.deadline
+        ):
+            # Never overwrite an authoritative saved deadline with a fuzzy AI guess or null
+            deadline_dt: Optional[datetime] = matched_saved.deadline
+            dl_source = AssumptionSource.PROFILE
+            dl_confirm = False
+            dl_just = f"Saved deadline preserved from {profile.name}'s profile."
+        elif raw_dl_dt is None:
+            deadline_dt = None
+            dl_source = AssumptionSource.AI_ESTIMATE
+            dl_confirm = True
+            dl_just = "Deadline was not provided; supply the exact PKT due date and time."
+        elif raw_dl_is_fuzzy:
+            deadline_dt = raw_dl_dt
+            dl_source = AssumptionSource.AI_ESTIMATE
+            dl_confirm = True
+            dl_just = (
+                matched_deadline_asm.justification.strip()
+                if matched_deadline_asm is not None
+                else f"Estimated from relative phrase '{raw_task.deadline_text.strip()}'."
+            )
+        else:
+            deadline_dt = raw_dl_dt
+            dl_source = AssumptionSource.USER
+            dl_confirm = False
+            dl_just = (
+                f"Explicitly stated by student ('{raw_task.deadline_text.strip()}')."
+                if raw_task.deadline_text.strip()
+                else "Explicitly stated by student."
+            )
+
         if deadline_dt is None:
-            missing_info.append(f"deadline for '{title_clean}'")
+            unresolved_task_titles.append(resolved_title)
+            missing_info.append(f"deadline for '{resolved_title}'")
             questions.append(
-                f"What is the exact deadline date and time (PKT) for '{title_clean}'?"
+                f"What is the exact deadline date and time (PKT) for '{resolved_title}'?"
             )
             _add_assumption(
                 aid=f"asm_{task_id}_deadline",
                 key=f"task.{task_id}.deadline",
-                label=f"{title_clean} Deadline",
+                label=f"{resolved_title} Deadline",
                 value="",
                 unit="PKT ISO-8601",
-                source=AssumptionSource.AI_ESTIMATE,
-                justification="Deadline was not provided; supply the exact PKT due date and time.",
+                source=dl_source,
+                justification=dl_just,
                 requires_confirmation=True,
                 editable=True,
             )
         else:
-            is_estimated = (
-                (
-                    matched_deadline_asm is not None
-                    and (
-                        matched_deadline_asm.source == "ai_estimate"
-                        or matched_deadline_asm.requires_confirmation
-                    )
-                )
-                or _is_fuzzy_deadline_phrase(raw_task.deadline_text)
-            )
-            if is_estimated:
-                dl_source = AssumptionSource.AI_ESTIMATE
-                dl_confirm = True
-                dl_just = (
-                    matched_deadline_asm.justification.strip()
-                    if matched_deadline_asm is not None
-                    else f"Estimated from relative phrase '{raw_task.deadline_text.strip()}'."
-                )
-            else:
-                dl_source = AssumptionSource.USER
-                dl_confirm = False
-                dl_just = (
-                    f"Explicitly stated by student ('{raw_task.deadline_text.strip()}')."
-                    if raw_task.deadline_text.strip()
-                    else "Explicitly stated by student."
-                )
             _add_assumption(
                 aid=f"asm_{task_id}_deadline",
                 key=f"task.{task_id}.deadline",
-                label=f"{title_clean} Deadline",
+                label=f"{resolved_title} Deadline",
                 value=deadline_dt.isoformat(),
                 unit="PKT ISO-8601",
                 source=dl_source,
@@ -654,53 +940,95 @@ def _build_scenario_from_extraction(
             )
 
         if has_valid_dur:
-            assert raw_task.remaining_minutes is not None
+            assert resolved_dur is not None
             _add_assumption(
                 aid=f"asm_{task_id}_dur",
                 key=f"task.{task_id}.remaining_minutes",
-                label=f"{title_clean} Remaining Effort",
-                value=raw_task.remaining_minutes,
+                label=f"{resolved_title} Remaining Effort",
+                value=resolved_dur,
                 unit="minutes",
-                source=AssumptionSource.USER,
-                justification="Task effort extracted from student input.",
+                source=dur_source,
+                justification=dur_just,
                 requires_confirmation=False,
             )
 
         draft_tasks.append(
             {
                 "id": task_id,
-                "title": title_clean,
-                "course": raw_task.course.strip(),
-                "total_duration_minutes": raw_task.remaining_minutes,
+                "title": resolved_title,
+                "course": raw_task.course.strip() or (matched_saved.course if matched_saved else ""),
+                "total_duration_minutes": resolved_dur,
                 "completed_minutes": 0,
                 "deadline": deadline_dt.isoformat() if deadline_dt is not None else None,
-                "mandatory": raw_task.mandatory,
-                "splittable": raw_task.splittable,
+                "mandatory": matched_saved.mandatory if matched_saved else raw_task.mandatory,
+                "splittable": matched_saved.splittable if matched_saved else raw_task.splittable,
                 "min_chunk_minutes": (
-                    min(profile.min_study_block_minutes, raw_task.remaining_minutes)
-                    if has_valid_dur and raw_task.remaining_minutes is not None
+                    min(profile.min_study_block_minutes, resolved_dur)
+                    if has_valid_dur and resolved_dur is not None
                     else profile.min_study_block_minutes
                 ),
-                "priority": min(5, idx),
+                "priority": matched_saved.priority if matched_saved else min(5, idx),
             }
         )
 
         if has_valid_dur and deadline_dt is not None:
-            assert raw_task.remaining_minutes is not None
+            assert resolved_dur is not None
             tasks.append(
                 AcademicTask(
                     id=task_id,
-                    title=title_clean,
-                    course=raw_task.course.strip(),
-                    total_duration_minutes=raw_task.remaining_minutes,
+                    title=resolved_title,
+                    course=raw_task.course.strip() or (matched_saved.course if matched_saved else ""),
+                    total_duration_minutes=resolved_dur,
                     completed_minutes=0,
                     deadline=deadline_dt,
-                    mandatory=raw_task.mandatory,
-                    splittable=raw_task.splittable,
-                    min_chunk_minutes=min(profile.min_study_block_minutes, raw_task.remaining_minutes),
-                    priority=min(5, idx),
+                    mandatory=matched_saved.mandatory if matched_saved else raw_task.mandatory,
+                    splittable=matched_saved.splittable if matched_saved else raw_task.splittable,
+                    min_chunk_minutes=min(profile.min_study_block_minutes, resolved_dur),
+                    priority=matched_saved.priority if matched_saved else min(5, idx),
                 )
             )
+
+    # Append all remaining unmatched saved personal profile tasks
+    for saved_task in saved_tasks:
+        if saved_task.id in matched_saved_task_ids:
+            continue
+        saved_tid = _ensure_unique_id(saved_task.id, used_task_ids)
+        task_copy = saved_task.model_copy(update={"id": saved_tid})
+        tasks.append(task_copy)
+        draft_tasks.append(
+            {
+                "id": task_copy.id,
+                "title": task_copy.title,
+                "course": task_copy.course,
+                "total_duration_minutes": task_copy.total_duration_minutes,
+                "completed_minutes": task_copy.completed_minutes,
+                "deadline": task_copy.deadline.isoformat(),
+                "mandatory": task_copy.mandatory,
+                "splittable": task_copy.splittable,
+                "min_chunk_minutes": task_copy.min_chunk_minutes,
+                "priority": task_copy.priority,
+            }
+        )
+        _add_assumption(
+            aid=f"asm_{task_copy.id}_dur",
+            key=f"task.{task_copy.id}.remaining_minutes",
+            label=f"{task_copy.title} Remaining Effort",
+            value=task_copy.remaining_minutes,
+            unit="minutes",
+            source=AssumptionSource.PROFILE,
+            justification=f"Loaded from {profile.name}'s saved profile.",
+            requires_confirmation=False,
+        )
+        _add_assumption(
+            aid=f"asm_{task_copy.id}_deadline",
+            key=f"task.{task_copy.id}.deadline",
+            label=f"{task_copy.title} Deadline",
+            value=task_copy.deadline.isoformat(),
+            unit="PKT ISO-8601",
+            source=AssumptionSource.PROFILE,
+            justification=f"Saved deadline from {profile.name}'s profile.",
+            requires_confirmation=False,
+        )
 
     # 3. Original proposed activity (if extracted)
     original_option: Optional[DecisionOption] = None
@@ -731,12 +1059,20 @@ def _build_scenario_from_extraction(
             source=AssumptionSource.USER,
         )
 
-    # 4. Fixed commitments (saved personal profile + caller-supplied + extracted)
+    # 4. Fixed commitments (saved personal profile + weekly timetable + caller-supplied + extracted)
     commitments: list[FixedCommitment] = []
     used_comm_ids: set[str] = set()
-    for base_comm in (
-        list(personal_profile.fixed_commitments) if personal_profile is not None else []
-    ) + list(existing_commitments or []):
+    if personal_profile is not None:
+        base_comms = build_effective_commitments(
+            personal_profile,
+            reference_time=ref_pkt,
+            tasks=tasks,
+            extra_commitments=list(existing_commitments or []),
+            option=original_option,
+        )
+    else:
+        base_comms = list(existing_commitments or [])
+    for base_comm in base_comms:
         cid = _ensure_unique_id(base_comm.id, used_comm_ids)
         commitments.append(base_comm.model_copy(update={"id": cid}))
     for idx, raw_comm in enumerate(extracted.fixed_commitments, start=1):
@@ -766,6 +1102,7 @@ def _build_scenario_from_extraction(
                 is_protected=True,
             )
         )
+    commitments = deduplicate_commitments(commitments)
 
     # 5. Carry over non-duplicate contextual AI assumptions (skip task deadlines already bound above)
     existing_keys = {a.key for a in assumptions}
@@ -796,16 +1133,42 @@ def _build_scenario_from_extraction(
             editable=True,
         )
 
-    # 6. Check if Gemini itself flagged unresolved critical missing info
+    # 5b. Record reported unexpected delay if mentioned (transparency without double-penalizing past loss)
+    if extracted.unexpected_delay_minutes is not None and extracted.unexpected_delay_minutes > 0:
+        _add_assumption(
+            aid="asm_unexpected_delay",
+            key="context.unexpected_delay_minutes",
+            label="Reported Time Already Lost",
+            value=extracted.unexpected_delay_minutes,
+            unit="minutes",
+            source=AssumptionSource.USER,
+            justification=(
+                f"Student reported {extracted.unexpected_delay_minutes} min already lost; "
+                f"remaining work is scheduled from {ref_pkt.strftime('%I:%M %p').lstrip('0')} PKT "
+                f"without sacrificing protected sleep."
+            ),
+            requires_confirmation=False,
+            editable=False,
+        )
+
+    # 6. Reconcile Gemini missing_critical_info & clarifying_questions against known structured data
+    has_sleep_window = any(w.category == "sleep" for w in profile.protected_windows)
+    reconcile_kwargs = {
+        "has_balance": balance is not None and balance >= 0,
+        "has_days": days is not None and days >= 0,
+        "has_daily_essential": daily_essential is not None and daily_essential >= 0,
+        "has_reserved": saved_fs is not None,
+        "has_tasks": len(tasks) > 0,
+        "has_sleep": has_sleep_window,
+        "unresolved_task_titles": unresolved_task_titles,
+    }
     for item in extracted.missing_critical_info:
-        low = item.lower()
-        if "essential" in low and "daily" in low:
+        if _is_missing_item_already_resolved(item, **reconcile_kwargs):
             continue
         if item not in missing_info:
             missing_info.append(item)
     for q in extracted.clarifying_questions:
-        low = q.lower()
-        if "essential" in low and "daily" in low:
+        if _is_missing_item_already_resolved(q, **reconcile_kwargs):
             continue
         if q not in questions:
             questions.append(q)
@@ -1150,6 +1513,7 @@ def select_recommended_option(
     user_preferences: Optional[list[str]] = None,
     option_sources: Optional[dict[str, OptionSource]] = None,
     ai_explanation_outdated: bool = False,
+    original_request_ids: Optional[set[str]] = None,
 ) -> AgentRecommendation:
     """Deterministically rank VERIFIED options balancing constraints and wellbeing.
 
@@ -1245,10 +1609,63 @@ def select_recommended_option(
         if ai_explanation_outdated
         else ""
     )
+
+    # Identify original request (if any) to give a concrete, grounded comparison
+    orig_ids = original_request_ids or set()
+    orig_ev = next((ev for ev in evaluations if ev.option.id in orig_ids), None)
+    if orig_ev is None and len(evaluations) > 1:
+        # Fallback: longest/highest-cost active non-postponement option different from best
+        other_active = [
+            ev
+            for ev in evaluations
+            if ev.option.id != best.option.id
+            and not ev.option.is_postponement
+            and (ev.option.duration_minutes > 0 or ev.option.cost_pkr > 0)
+        ]
+        if other_active:
+            orig_ev = max(
+                other_active,
+                key=lambda ev: (ev.option.duration_minutes, ev.option.cost_pkr),
+            )
+
+    comparison_clause = ""
+    if orig_ev is not None and orig_ev.option.id != best.option.id:
+        time_saved = orig_ev.option.duration_minutes - best.option.duration_minutes
+        money_saved = orig_ev.option.cost_pkr - best.option.cost_pkr
+        delta_parts: list[str] = []
+        if time_saved > 0:
+            delta_parts.append(f"{time_saved} more minutes")
+        if money_saved > 0:
+            delta_parts.append(f"Rs. {money_saved:,} more")
+        delta_text = " and ".join(delta_parts)
+
+        if orig_ev.verification.status == VerificationStatus.VERIFIED:
+            if delta_text and best.option.duration_minutes > 0:
+                comparison_clause = (
+                    f" Gives you a {best.option.duration_minutes}-minute break/activity while "
+                    f"preserving {delta_text} compared to '{orig_ev.option.title}'. "
+                    f"Note: '{orig_ev.option.title}' is also verified feasible if you prefer it."
+                )
+            elif delta_text:
+                comparison_clause = (
+                    f" Preserves {delta_text} compared to '{orig_ev.option.title}' "
+                    f"(which is also verified feasible if you prefer it)."
+                )
+            else:
+                comparison_clause = (
+                    f" Note: '{orig_ev.option.title}' is also verified feasible under current constraints."
+                )
+        else:
+            comparison_clause = (
+                f" Unlike '{orig_ev.option.title}' (rejected under current constraints), "
+                f"this option keeps every mandatory deadline achievable."
+            )
+
     explanation = (
         f"Recommended '{best.option.title}': independently verified to meet all mandatory "
         f"deadlines ({min_slack} min minimum slack) and essential living costs with a "
-        f"Rs. {f.surplus_pkr} surplus while preserving protected sleep and commitments.{outdated_note}"
+        f"Rs. {f.surplus_pkr} surplus while preserving protected sleep and commitments."
+        f"{comparison_clause}{outdated_note}"
     )
 
     return AgentRecommendation(
@@ -1398,33 +1815,71 @@ def _ensure_editable_core_assumptions(
     return assumptions
 
 
+_NEGATIVE_COORDINATION_PATTERNS: tuple[str, ...] = (
+    "no coordination",
+    "not required",
+    "none required",
+    "no external",
+    "solo activity",
+    "doesn't require",
+    "does not require",
+    "no agreement needed",
+    "no rescheduling",
+    "independent activity",
+    "no one else",
+    "on your own",
+    "n/a",
+    "none",
+)
+
+
+def _is_negative_coordination_note(note: str) -> bool:
+    """Return True if a coordination note actually states that NO coordination is needed."""
+    low = note.strip().lower()
+    if not low:
+        return True
+    if low in ("none", "n/a", "no", "false"):
+        return True
+    return any(pat in low for pat in _NEGATIVE_COORDINATION_PATTERNS)
+
+
 def _collect_option_caveats(
     ai_opt: AIProposalOption | AIRevisedOption,
     dec_opt: DecisionOption,
     original_option: Optional[DecisionOption],
     social_context: str = "",
 ) -> list[str]:
-    """Collect explicit coordination and estimated-pricing caveats for an AI option.
+    """Collect genuine coordination and estimated-pricing caveats for an AI option.
 
-    Includes a deterministic Python safeguard: if a non-postponement timed option
-    shifts outside the student's originally requested time window, a coordination
-    notice is attached automatically even if the model omitted `requires_coordination`.
+    Suppresses negative/non-actionable coordination statements (e.g., "Solo activity,
+    no coordination required.") so the UI never displays contradictory 'Needs coordination'
+    badges. Retains genuine coordination requirements, window-shift safeguards, and
+    estimated-price notices.
     """
     caveats: list[str] = []
     coord_note = getattr(ai_opt, "coordination_note", "").strip()
     req_coord = bool(getattr(ai_opt, "requires_coordination", False))
     est_cost = bool(getattr(ai_opt, "estimated_cost_assumption", False))
 
-    if coord_note:
-        caveats.append(coord_note)
-    elif req_coord:
+    if coord_note and not _is_negative_coordination_note(coord_note):
+        if req_coord or any(
+            kw in coord_note.lower()
+            for kw in ("confirm", "agree", "friends", "reschedul", "availab", "book", "check with")
+        ):
+            caveats.append(coord_note)
+    elif req_coord and not coord_note:
         caveats.append(
             "Requires rescheduling, agreement from others, or checking external availability."
         )
 
     # Deterministic check: detect rescheduling outside the user's requested window
+    is_solo = any(
+        tok in social_context.lower()
+        for tok in ("solo", "alone", "by myself", "individual", "independent")
+    )
     if (
-        not dec_opt.is_postponement
+        not is_solo
+        and not dec_opt.is_postponement
         and original_option is not None
         and original_option.start_time is not None
         and original_option.end_time is not None
@@ -1565,7 +2020,13 @@ def _run_stages_b_to_f(
             active_options = list(scenario.options)
             for opt in active_options:
                 used_option_ids.add(opt.id)
-                option_sources[opt.id] = OptionSource.SCENARIO_PRESET
+                if opt.source == AssumptionSource.USER or (
+                    original_option is not None and opt.id == original_option.id
+                ):
+                    option_sources[opt.id] = OptionSource.USER_REQUEST
+                    original_request_ids.add(opt.id)
+                else:
+                    option_sources[opt.id] = OptionSource.PYTHON_FALLBACK
         else:
             for ai_opt in prop_res.data.proposals:
                 dec_opt = _ai_option_to_decision_option(
@@ -1828,10 +2289,21 @@ def _run_stages_b_to_f(
         if metrics.python_only_mode:
             skip_reason = "Skipped AI revision: running in Python-only mode."
         elif not repair_targets:
-            skip_reason = (
-                "Skipped AI revision: all non-original proposals already passed verification "
-                "(original infeasible request preserved as rejected reference)."
-            )
+            rejected_orig = [
+                ev
+                for ev in evaluations
+                if ev.verification.status != VerificationStatus.VERIFIED
+            ]
+            if not rejected_orig:
+                skip_reason = (
+                    "Skipped AI revision: all proposals passed independent verification "
+                    "and revision was unnecessary."
+                )
+            else:
+                skip_reason = (
+                    "Skipped AI revision: all alternative proposals passed verification "
+                    "(original infeasible request preserved as rejected reference)."
+                )
         elif not baseline_potentially_feasible:
             skip_reason = (
                 "Skipped AI revision: baseline constraints already show no feasible budget or "
@@ -1858,31 +2330,58 @@ def _run_stages_b_to_f(
     ]
 
     if not verified_after_e:
-        fb_eval, fb_audits, fb_msg = generate_deterministic_fallback(working_scenario)
-        if fb_eval is not None:
+        primary_rejected_id = next(
+            (
+                ev.option.id
+                for ev in evaluations
+                if ev.verification.status != VerificationStatus.VERIFIED
+                and not ev.option.is_postponement
+            ),
+            evaluations[0].option.id if evaluations else None,
+        )
+        fb_evals, fb_caveats, fb_audits, fb_msg = generate_deterministic_fallback_options(
+            working_scenario, rejected_option_id=primary_rejected_id
+        )
+        if fb_evals:
             fallback_used = True
-            fallback_eval = fb_eval
-            if all(ev.option.id != fb_eval.option.id for ev in evaluations):
-                option_sources[fb_eval.option.id] = OptionSource.PYTHON_FALLBACK
-                evaluations.append(fb_eval)
-                working_scenario = working_scenario.model_copy(
-                    update={"options": [ev.option for ev in evaluations]}
-                )
-            else:
-                option_sources[fb_eval.option.id] = OptionSource.PYTHON_FALLBACK
+            fallback_eval = max(
+                fb_evals,
+                key=lambda ev: (
+                    ev.financial_forecast.projected_remaining_balance_pkr,
+                    ev.remaining_free_minutes,
+                    ev.option.id,
+                ),
+            )
+            for fb_ev in fb_evals:
+                if all(ev.option.id != fb_ev.option.id for ev in evaluations):
+                    option_sources[fb_ev.option.id] = OptionSource.PYTHON_FALLBACK
+                    evaluations.append(fb_ev)
+                else:
+                    option_sources[fb_ev.option.id] = OptionSource.PYTHON_FALLBACK
+                if fb_ev.option.id in fb_caveats:
+                    option_caveats[fb_ev.option.id] = list(fb_caveats[fb_ev.option.id])
+            working_scenario = working_scenario.model_copy(
+                update={"options": [ev.option for ev in evaluations]}
+            )
             audit_log.append(
                 AuditEntry(
                     timestamp=ref_pkt,
                     stage="deterministic_fallback",
-                    option_id=fb_eval.option.id,
+                    option_id=fallback_eval.option.id,
                     status=VerificationStatus.VERIFIED.value,
                     summary=(
-                        f"Deterministic Python fallback verified: '{fb_eval.option.title}' "
-                        f"[source=python_fallback] (surplus Rs. "
-                        f"{fb_eval.financial_forecast.surplus_pkr}, free "
-                        f"{fb_eval.remaining_free_minutes}m)."
+                        f"Deterministic Python fallback verified {len(fb_evals)} option(s): "
+                        + ", ".join(
+                            f"'{ev.option.title}' (surplus Rs. {ev.financial_forecast.surplus_pkr}, "
+                            f"free {ev.remaining_free_minutes}m)"
+                            for ev in fb_evals
+                        )
+                        + "."
                     ),
-                    details={"source": OptionSource.PYTHON_FALLBACK.value},
+                    details={
+                        "source": OptionSource.PYTHON_FALLBACK.value,
+                        "fallback_option_ids": [ev.option.id for ev in fb_evals],
+                    },
                 )
             )
         else:
@@ -1911,6 +2410,7 @@ def _run_stages_b_to_f(
             user_preferences=user_preferences,
             option_sources=option_sources,
             ai_explanation_outdated=False,
+            original_request_ids=original_request_ids,
         )
         final_status = (
             AgentStatus.PYTHON_ONLY_FALLBACK
@@ -2032,7 +2532,9 @@ def run_decision_agent(
     ext_res = service.extract_situation(
         user_text=user_text,
         profile_context=_profile_to_extraction_context(
-            selected_profile, personal_profile=personal_profile
+            selected_profile,
+            personal_profile=personal_profile,
+            reference_time=ref_pkt,
         ),
         reference_time_iso=ref_pkt.isoformat(),
         reference_weekday=ref_pkt.strftime("%A"),
@@ -2085,6 +2587,7 @@ def run_decision_agent(
             reference_time=ref_pkt,
             existing_commitments=existing_commitments,
             personal_profile=personal_profile,
+            user_text=user_text,
         )
     )
 
@@ -2303,9 +2806,36 @@ def _complete_pending_draft_with_assumptions(
     return result.model_copy(update={"pending_draft": None})
 
 
+def _refresh_scenario_timetable_commitments(
+    scenario: DecisionScenario,
+    personal_profile: Optional[PersonalProfileData],
+    *,
+    reference_time: Optional[datetime] = None,
+) -> DecisionScenario:
+    """Re-expand weekly timetable rules cleanly for a scenario's updated tasks/reference time."""
+    if personal_profile is None or not personal_profile.weekly_timetable:
+        return scenario
+    if scenario.profile.id != personal_profile.profile.id:
+        return scenario
+    ref_dt = reference_time if reference_time is not None else scenario.reference_time
+    non_tt_comms = [
+        c for c in scenario.fixed_commitments if not c.id.startswith("ttocc_")
+    ]
+    refreshed = build_effective_commitments(
+        personal_profile,
+        reference_time=ref_dt,
+        tasks=list(scenario.tasks),
+        extra_commitments=non_tt_comms,
+        option=scenario.options[0] if scenario.options else None,
+    )
+    return scenario.model_copy(update={"fixed_commitments": refreshed})
+
+
 def recalculate_decision_with_assumptions(
     previous_result: AgentDecisionResult,
     updated_assumptions: list[Assumption],
+    *,
+    personal_profile: Optional[PersonalProfileData] = None,
 ) -> AgentDecisionResult:
     """Deterministically recalculate an existing AgentDecisionResult after assumption edits.
 
@@ -2322,14 +2852,23 @@ def recalculate_decision_with_assumptions(
             "Cannot recalculate assumptions on a result that has no validated DecisionScenario."
         )
 
+    scenario_for_recalc = previous_result.scenario
+    if personal_profile is not None and personal_profile.weekly_timetable:
+        temp_res = recalculate_with_assumptions(scenario_for_recalc, updated_assumptions)
+        temp_sc = _rebuild_updated_scenario(scenario_for_recalc, updated_assumptions, temp_res)
+        refreshed_sc = _refresh_scenario_timetable_commitments(temp_sc, personal_profile)
+        scenario_for_recalc = scenario_for_recalc.model_copy(
+            update={"fixed_commitments": refreshed_sc.fixed_commitments}
+        )
+
     # Reuse Phase 3 deterministic recalculation (zero Gemini calls)
     phase3_result = recalculate_with_assumptions(
-        previous_result.scenario, updated_assumptions
+        scenario_for_recalc, updated_assumptions
     )
 
     # Rebuild updated scenario matching the mutated assumptions & parameters
     recalculated_scenario = _rebuild_updated_scenario(
-        previous_result.scenario, updated_assumptions, phase3_result
+        scenario_for_recalc, updated_assumptions, phase3_result
     )
     evaluations = list(phase3_result.option_evaluations)
     option_sources = dict(previous_result.option_sources)
@@ -2503,6 +3042,7 @@ def apply_recovery_replan(
     lost_minutes: int = 0,
     additional_expense_pkr: int = 0,
     disruption_reason: str = "Unexpected schedule or expense disruption",
+    personal_profile: Optional[PersonalProfileData] = None,
 ) -> AgentDecisionResult:
     """Apply Phase 3 deterministic recovery replanning with ZERO Gemini calls.
 
@@ -2515,24 +3055,28 @@ def apply_recovery_replan(
     if lost_minutes < 0 or additional_expense_pkr < 0:
         raise ValueError("lost_minutes and additional_expense_pkr must be non-negative.")
 
+    updated_ref = base_result.scenario.reference_time + timedelta(minutes=lost_minutes)
+    scenario_for_recovery = _refresh_scenario_timetable_commitments(
+        base_result.scenario, personal_profile, reference_time=updated_ref
+    )
+
     phase3_recovered = replan_after_disruption(
-        base_result.scenario,
+        scenario_for_recovery,
         lost_minutes=lost_minutes,
         additional_expense_pkr=additional_expense_pkr,
         completed_task_minutes=None,
         disruption_reason=disruption_reason,
     )
 
-    updated_ref = base_result.scenario.reference_time + timedelta(minutes=lost_minutes)
-    updated_financial = base_result.scenario.financial_state.model_copy(
+    updated_financial = scenario_for_recovery.financial_state.model_copy(
         update={
             "reserved_upcoming_payments_pkr": (
-                base_result.scenario.financial_state.reserved_upcoming_payments_pkr
+                scenario_for_recovery.financial_state.reserved_upcoming_payments_pkr
                 + additional_expense_pkr
             )
         }
     )
-    recovered_scenario = base_result.scenario.model_copy(
+    recovered_scenario = scenario_for_recovery.model_copy(
         update={
             "reference_time": updated_ref,
             "financial_state": updated_financial,

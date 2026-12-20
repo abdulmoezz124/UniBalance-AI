@@ -6,7 +6,7 @@ All durations are integer minutes and all monetary amounts are integer PKR.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import Annotated, Any, Literal, Optional
 from zoneinfo import ZoneInfo
@@ -104,6 +104,67 @@ class DeadlineRisk(str, Enum):
     HIGH = "high"
     CRITICAL = "critical"
     IMPOSSIBLE = "impossible"
+
+
+WEEKDAY_NAMES: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+WEEKDAY_FULL_NAMES: tuple[str, ...] = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+
+
+class WeeklyTimetableRule(BaseModel):
+    """Compact recurring weekly class or commute rule (expanded on demand, never persisted as copies).
+
+    Weekdays follow Python's `date.weekday()` convention: 0=Monday .. 6=Sunday.
+    Start and end times are same-day integer minutes in Asia/Karachi (0..1439, start < end).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: StableId
+    label: str = Field(min_length=1, max_length=120)
+    category: Literal["class", "commute"] = "class"
+    weekdays: list[int] = Field(min_length=1)
+    start_minute_of_day: int = Field(ge=0, lt=1440)
+    end_minute_of_day: int = Field(gt=0, lt=1440)
+
+    @field_validator("label")
+    @classmethod
+    def _clean_label(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Timetable label must not be empty.")
+        return cleaned
+
+    @field_validator("weekdays")
+    @classmethod
+    def _validate_weekdays(cls, value: list[int]) -> list[int]:
+        if not value:
+            raise ValueError("Select at least one weekday (Mon–Sun).")
+        normalized: set[int] = set()
+        for day in value:
+            if isinstance(day, bool) or not isinstance(day, int) or day < 0 or day > 6:
+                raise ValueError("Weekdays must be integers from 0 (Mon) to 6 (Sun).")
+            normalized.add(day)
+        return sorted(normalized)
+
+    @model_validator(mode="after")
+    def _validate_same_day_order(self) -> WeeklyTimetableRule:
+        if self.end_minute_of_day <= self.start_minute_of_day:
+            raise ValueError(
+                "Timetable end time must be strictly after start time on the same day."
+            )
+        return self
+
+    @property
+    def duration_minutes(self) -> int:
+        return self.end_minute_of_day - self.start_minute_of_day
 
 
 class DailyWindow(BaseModel):
@@ -449,6 +510,176 @@ class OptionEvaluation(BaseModel):
     minimum_changes_needed: list[str] = Field(default_factory=list)
     financial_forecast: FinancialForecast
     verification: VerificationResult
+
+
+class ActivityCategory(str, Enum):
+    """Supported categories for confirmed student activity history."""
+
+    ACADEMIC_STUDY = "academic_study"
+    UNIVERSITY_CLASSES = "university_classes"
+    TRANSPORTATION = "transportation"
+    MEALS = "meals"
+    REST_RELAXATION = "rest_relaxation"
+    GAMING = "gaming"
+    SOCIAL_ACTIVITIES = "social_activities"
+    OTHER = "other"
+
+
+ACTIVITY_CATEGORY_LABELS: dict[ActivityCategory, str] = {
+    ActivityCategory.ACADEMIC_STUDY: "Academic study",
+    ActivityCategory.UNIVERSITY_CLASSES: "University classes",
+    ActivityCategory.TRANSPORTATION: "Transportation",
+    ActivityCategory.MEALS: "Meals",
+    ActivityCategory.REST_RELAXATION: "Rest and relaxation",
+    ActivityCategory.GAMING: "Gaming",
+    ActivityCategory.SOCIAL_ACTIVITIES: "Social activities",
+    ActivityCategory.OTHER: "Other",
+}
+
+
+class ActivityInputSource(str, Enum):
+    """Origin of a recorded activity entry."""
+
+    MANUAL = "manual"
+    SCHEDULED_PREFILL = "scheduled_prefill"
+    VOICE_CONFIRMED = "voice_confirmed"
+    DEMO = "demo"
+
+
+class ActivityRecord(BaseModel):
+    """One student-confirmed historical activity record in Asia/Karachi time."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: StableId
+    activity_name: str = Field(min_length=1, max_length=120)
+    category: ActivityCategory
+    activity_date: date
+    start_time: Optional[AwarePKTDatetime] = None
+    end_time: Optional[AwarePKTDatetime] = None
+    planned_duration_minutes: Optional[int] = Field(default=None, gt=0, le=1440)
+    actual_duration_minutes: int = Field(gt=0, le=1440)
+    linked_task_id: Optional[str] = None
+    notes: str = Field(default="", max_length=400)
+    input_source: ActivityInputSource = Field(default=ActivityInputSource.MANUAL)
+    created_at: AwarePKTDatetime
+    submission_token: Optional[str] = Field(default=None, max_length=80)
+
+    @field_validator("activity_name")
+    @classmethod
+    def _validate_activity_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Activity name must not be empty.")
+        return cleaned
+
+    @field_validator("notes")
+    @classmethod
+    def _clean_notes(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("linked_task_id", "submission_token")
+    @classmethod
+    def _clean_optional_str(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _validate_timestamps(self) -> ActivityRecord:
+        if self.start_time is not None and self.end_time is not None:
+            _exact_positive_minutes(self.start_time, self.end_time, "ActivityRecord")
+        elif (self.start_time is None) != (self.end_time is None):
+            raise ValueError(
+                "ActivityRecord: provide both start_time and end_time, or leave both empty."
+            )
+        return self
+
+
+class TransactionType(str, Enum):
+    """Supported types for validated student financial transaction history."""
+
+    EXPENSE = "expense"
+    INCOME = "income"
+    BALANCE_ADJUSTMENT = "balance_adjustment"
+
+
+class TransactionCategory(str, Enum):
+    """Supported categories for student financial transaction records."""
+
+    FOOD = "food"
+    TRANSPORT = "transport"
+    ACADEMICS = "academics"
+    BILLS_DUES = "bills_dues"
+    ENTERTAINMENT = "entertainment"
+    ALLOWANCE = "allowance"
+    BALANCE_CORRECTION = "balance_correction"
+    OTHER = "other"
+
+
+TRANSACTION_CATEGORY_LABELS: dict[TransactionCategory, str] = {
+    TransactionCategory.FOOD: "Food",
+    TransactionCategory.TRANSPORT: "Transport",
+    TransactionCategory.ACADEMICS: "Academics",
+    TransactionCategory.BILLS_DUES: "Bills & Dues",
+    TransactionCategory.ENTERTAINMENT: "Entertainment",
+    TransactionCategory.ALLOWANCE: "Allowance / Income",
+    TransactionCategory.BALANCE_CORRECTION: "Balance Correction",
+    TransactionCategory.OTHER: "Other",
+}
+
+
+class TransactionRecord(BaseModel):
+    """One validated student financial transaction or explicit balance correction (PKR)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: StableId
+    transaction_date: date
+    transaction_type: TransactionType
+    category: TransactionCategory
+    amount_pkr: int = Field(gt=0, le=10_000_000)
+    balance_delta_pkr: int
+    resulting_balance_pkr: int = Field(ge=0, le=100_000_000)
+    description: str = Field(min_length=1, max_length=160)
+    created_at: AwarePKTDatetime
+    command_id: Optional[str] = Field(default=None, max_length=80)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Transaction description must not be empty.")
+        return cleaned
+
+    @field_validator("command_id")
+    @classmethod
+    def _clean_command_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _validate_delta_sign(self) -> TransactionRecord:
+        if self.transaction_type == TransactionType.EXPENSE:
+            if self.balance_delta_pkr != -self.amount_pkr:
+                raise ValueError(
+                    "Expense transaction balance_delta_pkr must equal -amount_pkr."
+                )
+        elif self.transaction_type == TransactionType.INCOME:
+            if self.balance_delta_pkr != self.amount_pkr:
+                raise ValueError(
+                    "Income transaction balance_delta_pkr must equal +amount_pkr."
+                )
+        elif self.transaction_type == TransactionType.BALANCE_ADJUSTMENT:
+            if self.balance_delta_pkr == 0 or abs(self.balance_delta_pkr) != self.amount_pkr:
+                raise ValueError(
+                    "Balance adjustment must have a non-zero balance_delta_pkr matching amount_pkr."
+                )
+        return self
 
 
 class DecisionResult(BaseModel):
