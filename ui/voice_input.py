@@ -18,7 +18,17 @@ from core.agent import (
     run_decision_agent,
     run_structured_scenario_agent,
 )
+from core.profiles import CUSTOM_PROFILE_ID, PersonalProfileData
 from core.schemas import DecisionScenario, PKT_TZ, StudentProfile, VerificationStatus
+from ui.profile_manager import (
+    KEY_PENDING_PROFILE_SELECT,
+    KEY_PROFILE_EDITOR_MODE,
+    get_available_profiles,
+    get_custom_profile,
+    init_profile_manager_state,
+    render_custom_profile_summary_html,
+    render_profile_action_bar,
+)
 from ui.dashboard import (
     KEY_ASSUMPTION_FORM_VERSION,
     KEY_BASE_AGENT_RESULT,
@@ -82,6 +92,7 @@ def init_input_state(
     state.setdefault(KEY_SCHEDULE_SELECTED_OPTION, None)
     state.setdefault(KEY_ANALYSIS_ELAPSED_MS, None)
     state.setdefault(KEY_ANALYSIS_ERROR, None)
+    init_profile_manager_state(state)
 
 
 def should_transcribe_audio(
@@ -202,6 +213,7 @@ def activate_demo_scenario(
 
     state[KEY_ACTIVE_DEMO_ID] = scenario.id
     state[KEY_ACTIVE_DEMO_PROFILE_ID] = scenario.profile.id
+    state[KEY_PROFILE_EDITOR_MODE] = None
     state[KEY_AGENT_RESULT] = result
     state[KEY_BASE_AGENT_RESULT] = result
     state[KEY_INITIAL_AGENT_RESULT] = result
@@ -222,10 +234,13 @@ def submit_decision_analysis(
     profile: StudentProfile,
     reference_time: Optional[datetime] = None,
     agent_runner: Callable[..., AgentDecisionResult] = run_decision_agent,
+    personal_profile: Optional[PersonalProfileData] = None,
 ) -> Optional[AgentDecisionResult]:
     """Explicitly run the decision agent using the final edited text in session state.
 
     Returns None without calling the agent if the decision text is blank.
+    When the active profile is the user's custom profile, attaches PersonalProfileData
+    so saved finances, tasks, and commitments are used while explicit text overrides them.
     """
     final_text = str(state.get(KEY_DECISION_TEXT, "")).strip()
     if not final_text:
@@ -237,14 +252,30 @@ def submit_decision_analysis(
         else datetime.now(PKT_TZ).replace(second=0, microsecond=0)
     )
 
+    active_personal: Optional[PersonalProfileData] = None
+    if profile.id == CUSTOM_PROFILE_ID:
+        active_personal = (
+            personal_profile
+            if personal_profile is not None
+            else get_custom_profile(state)
+        )
+
     state[KEY_ANALYSIS_ERROR] = None
     start_perf = time.perf_counter()
     try:
-        result = agent_runner(
-            user_text=final_text,
-            selected_profile=profile,
-            reference_time=ref_pkt,
-        )
+        if active_personal is not None:
+            result = agent_runner(
+                user_text=final_text,
+                selected_profile=profile,
+                reference_time=ref_pkt,
+                personal_profile=active_personal,
+            )
+        else:
+            result = agent_runner(
+                user_text=final_text,
+                selected_profile=profile,
+                reference_time=ref_pkt,
+            )
     except Exception:
         elapsed = int((time.perf_counter() - start_perf) * 1000)
         state[KEY_ANALYSIS_ELAPSED_MS] = elapsed
@@ -293,15 +324,24 @@ def _get_cached_whisper_model() -> Any:
 
 
 def render_profile_selector(profiles: list[StudentProfile]) -> StudentProfile:
-    """Render student profile selector using loaded JSON profiles."""
+    """Render student profile selector (My Profile + synthetic Demo Profiles) and actions."""
     import streamlit as st
 
     if not profiles:
         st.error("No student profiles found in data/profiles.json.")
         st.stop()
 
-    profiles_by_id = {p.id: p for p in profiles}
-    profile_ids = [p.id for p in profiles]
+    init_profile_manager_state(st.session_state)
+    all_profiles = get_available_profiles(st.session_state, profiles)
+    profiles_by_id = {p.id: p for p in all_profiles}
+    profile_ids = [p.id for p in all_profiles]
+
+    # Apply any pending profile selection BEFORE instantiating the selectbox widget
+    pending_id = st.session_state.get(KEY_PENDING_PROFILE_SELECT)
+    if pending_id is not None:
+        st.session_state[KEY_PENDING_PROFILE_SELECT] = None
+        if pending_id in profiles_by_id:
+            st.session_state[KEY_SELECTED_PROFILE_ID] = pending_id
 
     current_id = st.session_state.get(KEY_SELECTED_PROFILE_ID)
     if current_id not in profiles_by_id:
@@ -313,19 +353,29 @@ def render_profile_selector(profiles: list[StudentProfile]) -> StudentProfile:
     def _format_profile(pid: str) -> str:
         p = profiles_by_id[pid]
         role = p.student_type.replace("_", " ").title()
-        return f"{p.name} — {role} ({p.city})"
+        if pid == CUSTOM_PROFILE_ID:
+            return f"{p.name} — My Profile ({role}, {p.city})"
+        return f"{p.name} — {role} ({p.city}) · Demo"
 
     from ui.styles import escape_text, status_badge_html
+
+    active_preview_id = st.session_state.get(KEY_SELECTED_PROFILE_ID, profile_ids[0])
+    is_custom_selected = active_preview_id == CUSTOM_PROFILE_ID
+    badge_html = (
+        status_badge_html("My Profile", "green")
+        if is_custom_selected
+        else status_badge_html("Demo Profile", "blue")
+    )
 
     # Place label + badge cleanly above the dropdown row with clear vertical separation
     st.markdown(
         '<div class="ub-field-head">'
         '<span class="ub-field-label">Student Profile</span>'
-        f'{status_badge_html("Demo Profile", "blue")}'
+        f"{badge_html}"
         "</div>",
         unsafe_allow_html=True,
     )
-    col_sel, col_meta = st.columns([2.2, 2.8], vertical_alignment="center")
+    col_sel, col_meta = st.columns([2.1, 2.9], vertical_alignment="center")
     with col_sel:
         selected_id = st.selectbox(
             "Student Profile",
@@ -336,17 +386,32 @@ def render_profile_selector(profiles: list[StudentProfile]) -> StudentProfile:
         )
     handle_profile_change(st.session_state, selected_id)
     profile = profiles_by_id[selected_id]
+    custom_data = get_custom_profile(st.session_state)
+
     with col_meta:
-        meta_text = (
-            f"{profile.university_year} · Essentials: Rs. {profile.default_daily_essential_pkr:,}/day · "
-            f"Protected sleep: {profile.min_sleep_minutes // 60}h"
-        )
-        st.markdown(
-            f'<div class="ub-profile-meta">{escape_text(meta_text)}'
-            f'<div class="ub-profile-hint">Sample defaults can be overridden by the details you provide.</div>'
-            f"</div>",
-            unsafe_allow_html=True,
-        )
+        if selected_id == CUSTOM_PROFILE_ID and custom_data is not None:
+            st.markdown(
+                render_custom_profile_summary_html(custom_data),
+                unsafe_allow_html=True,
+            )
+        else:
+            meta_text = (
+                f"{profile.university_year} · Essentials: Rs. {profile.default_daily_essential_pkr:,}/day · "
+                f"Protected sleep: {profile.min_sleep_minutes // 60}h"
+            )
+            st.markdown(
+                f'<div class="ub-profile-meta">{escape_text(meta_text)}'
+                f'<div class="ub-profile-hint">Sample defaults can be overridden by the details you provide.</div>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+    render_profile_action_bar(
+        st.session_state,
+        clear_results_fn=clear_result_state,
+        selected_profile_key=KEY_SELECTED_PROFILE_ID,
+        active_profile_key=KEY_ACTIVE_PROFILE_ID,
+    )
     return profile
 
 
@@ -450,7 +515,7 @@ def render_voice_and_text_input(*, show_heading: bool = True) -> bool:
     st.text_area(
         "Your decision details",
         key=KEY_DECISION_TEXT,
-        height=108,
+        height=148,
         placeholder=(
             "Example: I have Rs. 3,000 left for 5 days, daily essentials are Rs. 500, "
             "an OS assignment takes 2 hours due tonight at 11 PM, and friends invited me "

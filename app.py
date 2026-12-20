@@ -7,8 +7,13 @@ import time
 
 import streamlit as st
 
-from core.agent import run_structured_scenario_agent
+from core.agent import (
+    ResultOutcomeCategory,
+    classify_agent_outcome,
+    run_structured_scenario_agent,
+)
 from core.engine import load_demo_profiles, load_demo_scenarios
+from core.profiles import CUSTOM_PROFILE_ID
 from core.schemas import DecisionScenario, PKT_TZ
 from services.gemini_service import GeminiService
 from ui.dashboard import (
@@ -22,6 +27,7 @@ from ui.dashboard import (
     render_decision_dashboard,
     sync_schedule_selection_to_recommended,
 )
+from ui.profile_manager import get_available_profiles, get_custom_profile
 from ui.styles import (
     escape_text,
     inject_styles,
@@ -35,6 +41,7 @@ from ui.voice_input import (
     KEY_AGENT_RESULT,
     KEY_ANALYSIS_ELAPSED_MS,
     KEY_ANALYSIS_ERROR,
+    KEY_DECISION_TEXT,
     KEY_SELECTED_PROFILE_ID,
     activate_demo_scenario,
     clear_input_state,
@@ -212,16 +219,26 @@ def main() -> None:
 
     # Compact brand header with contextual mode badge
     header_badge = None
+    active_outcome = (
+        classify_agent_outcome(active_result) if active_result is not None else None
+    )
     if active_result is not None:
-        if active_demo_id and active_result.metrics.python_only_mode:
+        if active_outcome == ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE:
+            header_badge = ("AI Unavailable", "amber")
+        elif active_outcome == ResultOutcomeCategory.INVALID_AI_RESPONSE:
+            header_badge = ("Invalid AI Output", "amber")
+        elif active_result.manual_fallback_used:
+            header_badge = ("Local Manual Plan", "blue")
+        elif active_demo_id and active_result.metrics.python_only_mode:
             header_badge = ("Demo Scenario", "blue")
         elif active_result.metrics.python_only_mode:
-            header_badge = ("Offline Mode", "amber")
+            header_badge = ("Local Fallback", "amber")
         else:
             header_badge = ("AI + Verified", "green")
     render_brand_header(mode_badge=header_badge)
 
-    profiles_by_id = {p.id: p for p in profiles}
+    all_profiles = get_available_profiles(st.session_state, profiles)
+    profiles_by_id = {p.id: p for p in all_profiles}
     is_viewing_demo = active_result is not None and active_demo_id is not None
 
     if is_viewing_demo and active_result.scenario is not None:
@@ -264,7 +281,44 @@ def main() -> None:
         and active_result.metrics.python_only_mode
         and active_result.scenario is not None
     )
-    if show_run_ai:
+    show_retry_ai = bool(
+        active_outcome
+        in (
+            ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE,
+            ResultOutcomeCategory.INVALID_AI_RESPONSE,
+        )
+        and str(st.session_state.get(KEY_DECISION_TEXT, "")).strip()
+    )
+    if show_retry_ai:
+        nav_c1, nav_c2, nav_c3 = st.columns([1.2, 1.4, 1.2])
+        nav_c1.button(
+            "← Back to Home",
+            use_container_width=True,
+            on_click=return_to_home,
+            args=(st.session_state,),
+            help="Return to your home input screen without losing your text or selected profile.",
+        )
+        if nav_c2.button(
+            "Retry AI Analysis",
+            type="primary",
+            key="ub_btn_retry_ai_analysis",
+            use_container_width=True,
+            help="Retry Gemini analysis once using your preserved input and active profile.",
+        ):
+            with st.spinner("Retrying Gemini analysis and verifying in Python..."):
+                submit_decision_analysis(
+                    st.session_state,
+                    profile=selected_profile,
+                )
+            st.rerun()
+        nav_c3.button(
+            "New Decision",
+            use_container_width=True,
+            on_click=clear_input_state,
+            args=(st.session_state,),
+            help="Clear results and input text to start a fresh decision.",
+        )
+    elif show_run_ai:
         nav_c1, nav_c2, nav_c3 = st.columns([1.2, 1.3, 1.2])
         nav_c1.button(
             "← Back to Home",
@@ -325,7 +379,17 @@ def main() -> None:
         st.error(analysis_error)
 
     # Render complete dashboard (Recommendation, KPIs, Comparison, Tabs, Recovery)
-    render_decision_dashboard(active_result, st.session_state)
+    active_personal = (
+        get_custom_profile(st.session_state)
+        if selected_profile.id == CUSTOM_PROFILE_ID
+        else None
+    )
+    render_decision_dashboard(
+        active_result,
+        st.session_state,
+        selected_profile=selected_profile,
+        personal_profile=active_personal,
+    )
 
 
 if __name__ == "__main__":

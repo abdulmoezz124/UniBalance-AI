@@ -34,6 +34,7 @@ from core.engine import (
     schedule_tasks,
     subtract_intervals,
 )
+from core.profiles import PersonalProfileData
 from core.schemas import (
     AcademicTask,
     Assumption,
@@ -100,6 +101,17 @@ class AgentStatus(str, Enum):
     PYTHON_ONLY_FALLBACK = "PYTHON_ONLY_FALLBACK"
 
 
+class ResultOutcomeCategory(str, Enum):
+    """Explicit user-facing classification separating AI failures from constraint infeasibility."""
+
+    SUCCESSFUL_ANALYSIS = "successful_analysis"
+    MISSING_REQUIRED_INFO = "missing_required_info"
+    GENUINE_INFEASIBILITY = "genuine_infeasibility"
+    AI_SERVICE_UNAVAILABLE = "ai_service_unavailable"
+    INVALID_AI_RESPONSE = "invalid_ai_response"
+    DETERMINISTIC_FALLBACK = "deterministic_fallback"
+
+
 class AgentRecommendation(BaseModel):
     """Transparent deterministic recommendation grounded strictly in verified facts."""
 
@@ -122,6 +134,7 @@ class AgentMetrics(BaseModel):
     logical_gemini_calls: int = Field(default=0, ge=0)
     actual_api_requests: int = Field(default=0, ge=0)
     models_used: list[str] = Field(default_factory=list)
+    models_attempted: list[str] = Field(default_factory=list)
     total_gemini_elapsed_ms: int = Field(default=0, ge=0)
     extraction_ms: int = Field(default=0, ge=0)
     python_baseline_ms: int = Field(default=0, ge=0)
@@ -132,6 +145,7 @@ class AgentMetrics(BaseModel):
     request_log: list[dict[str, Any]] = Field(default_factory=list)
     python_only_mode: bool = Field(default=False)
     gemini_error: Optional[str] = None
+    gemini_error_code: Optional[str] = None
 
 
 class AgentDecisionResult(BaseModel):
@@ -140,10 +154,12 @@ class AgentDecisionResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: AgentStatus
+    outcome_category: Optional[ResultOutcomeCategory] = None
     scenario: Optional[DecisionScenario] = None
     decision_result: Optional[DecisionResult] = None
     recommendation: Optional[AgentRecommendation] = None
     option_sources: dict[str, OptionSource] = Field(default_factory=dict)
+    option_caveats: dict[str, list[str]] = Field(default_factory=dict)
     assumptions: list[Assumption] = Field(default_factory=list)
     missing_information: list[str] = Field(default_factory=list)
     clarifying_questions: list[str] = Field(default_factory=list)
@@ -151,10 +167,40 @@ class AgentDecisionResult(BaseModel):
     revision_attempted: bool = Field(default=False)
     revision_succeeded: bool = Field(default=False)
     fallback_used: bool = Field(default=False)
+    manual_fallback_used: bool = Field(default=False)
     user_preferences: list[str] = Field(default_factory=list)
     audit_log: list[AuditEntry] = Field(default_factory=list)
     metrics: AgentMetrics = Field(default_factory=AgentMetrics)
     pending_draft: Optional[dict[str, Any]] = Field(default=None)
+
+
+def classify_agent_outcome(result: AgentDecisionResult) -> ResultOutcomeCategory:
+    """Classify an AgentDecisionResult cleanly without confusing AI errors with infeasibility."""
+    if result.status == AgentStatus.NEEDS_INPUT:
+        return ResultOutcomeCategory.MISSING_REQUIRED_INFO
+
+    # Extraction / API failure before any deterministic scenario evaluation occurred
+    if result.scenario is None and result.decision_result is None:
+        if result.outcome_category in (
+            ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE,
+            ResultOutcomeCategory.INVALID_AI_RESPONSE,
+        ):
+            return result.outcome_category
+        if result.metrics.gemini_error_code == "malformed_response":
+            return ResultOutcomeCategory.INVALID_AI_RESPONSE
+        return ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE
+
+    if result.status == AgentStatus.NO_FEASIBLE_SOLUTION:
+        return ResultOutcomeCategory.GENUINE_INFEASIBILITY
+
+    if (
+        result.manual_fallback_used
+        or result.fallback_used
+        or result.metrics.python_only_mode
+    ):
+        return ResultOutcomeCategory.DETERMINISTIC_FALLBACK
+
+    return ResultOutcomeCategory.SUCCESSFUL_ANALYSIS
 
 
 # ---------------------------------------------------------------------------
@@ -205,13 +251,26 @@ def _format_minute_of_day(minute_of_day: int) -> str:
     return f"{minute_of_day // 60:02d}:{minute_of_day % 60:02d}"
 
 
-def _profile_to_extraction_context(profile: StudentProfile) -> dict[str, Any]:
+def _profile_to_extraction_context(
+    profile: StudentProfile,
+    personal_profile: Optional[PersonalProfileData] = None,
+) -> dict[str, Any]:
     """Minimal profile context needed during Stage A extraction (avoids redundant payload)."""
-    return {
+    ctx: dict[str, Any] = {
         "city": profile.city,
         "student_type": profile.student_type,
         "default_daily_essential_pkr": profile.default_daily_essential_pkr,
     }
+    if personal_profile is not None:
+        fs = personal_profile.financial_state
+        ctx["saved_profile_defaults"] = {
+            "balance_pkr": fs.current_balance_pkr,
+            "days_until_allowance": fs.days_until_allowance,
+            "daily_essential_pkr": fs.essential_daily_expense_pkr,
+            "reserved_pkr": fs.reserved_upcoming_payments_pkr,
+            "saved_task_titles": [t.title for t in personal_profile.tasks],
+        }
+    return ctx
 
 
 def _record_gemini_metrics(
@@ -222,18 +281,28 @@ def _record_gemini_metrics(
     metrics.total_gemini_elapsed_ms += call_result.elapsed_ms
     if call_result.model_used and call_result.model_used not in metrics.models_used:
         metrics.models_used.append(call_result.model_used)
-    if not call_result.ok and call_result.error_message:
-        metrics.gemini_error = call_result.error_message
+    for m_name in getattr(call_result, "models_attempted", []):
+        if m_name and m_name not in metrics.models_attempted:
+            metrics.models_attempted.append(m_name)
+    if not call_result.ok:
+        if call_result.error_message:
+            metrics.gemini_error = call_result.error_message
+        if getattr(call_result, "error_code", None):
+            metrics.gemini_error_code = call_result.error_code
     for attempt in getattr(call_result, "attempts", []):
+        if attempt.model and attempt.model not in metrics.models_attempted:
+            metrics.models_attempted.append(attempt.model)
         metrics.request_log.append(
             {
                 "stage": stage,
                 "model": attempt.model,
+                "outcome": "ok" if attempt.ok else "failed",
                 "elapsed_ms": attempt.elapsed_ms,
                 "ok": attempt.ok,
                 "error_code": attempt.error_code,
                 "http_status": attempt.http_status,
                 "error_message": attempt.error_message,
+                "fallback_reason": getattr(attempt, "fallback_reason", None),
             }
         )
 
@@ -258,6 +327,7 @@ def _build_scenario_from_extraction(
     profile: StudentProfile,
     reference_time: datetime,
     existing_commitments: Optional[list[FixedCommitment]] = None,
+    personal_profile: Optional[PersonalProfileData] = None,
 ) -> tuple[
     Optional[DecisionScenario],
     Optional[DecisionOption],
@@ -305,8 +375,19 @@ def _build_scenario_from_extraction(
             )
         )
 
-    # 1. Financial fields (explicit user > profile default; never invent balance/days)
-    balance = extracted.available_balance_pkr
+    # 1. Financial fields (explicit user > saved personal profile > demo profile default)
+    saved_fs = personal_profile.financial_state if personal_profile is not None else None
+
+    if extracted.available_balance_pkr is not None:
+        balance: Optional[int] = extracted.available_balance_pkr
+        balance_from_profile = False
+    elif saved_fs is not None:
+        balance = saved_fs.current_balance_pkr
+        balance_from_profile = True
+    else:
+        balance = None
+        balance_from_profile = False
+
     if balance is None:
         missing_info.append("current available balance (PKR)")
         questions.append("How much money (in PKR) do you currently have available?")
@@ -320,12 +401,25 @@ def _build_scenario_from_extraction(
             label="Current Available Balance",
             value=balance,
             unit="PKR",
-            source=AssumptionSource.USER,
-            justification="Explicitly stated by the student.",
+            source=AssumptionSource.PROFILE if balance_from_profile else AssumptionSource.USER,
+            justification=(
+                f"Loaded from {profile.name}'s saved profile (override in your text or Edit Assumptions)."
+                if balance_from_profile
+                else "Explicitly stated by the student."
+            ),
             requires_confirmation=False,
         )
 
-    days = extracted.days_until_allowance
+    if extracted.days_until_allowance is not None:
+        days: Optional[int] = extracted.days_until_allowance
+        days_from_profile = False
+    elif saved_fs is not None:
+        days = saved_fs.days_until_allowance
+        days_from_profile = True
+    else:
+        days = None
+        days_from_profile = False
+
     if days is None:
         missing_info.append("days until next allowance")
         questions.append("How many days remain until your next allowance or income?")
@@ -339,8 +433,12 @@ def _build_scenario_from_extraction(
             label="Days Until Next Allowance",
             value=days,
             unit="days",
-            source=AssumptionSource.USER,
-            justification="Explicitly stated by the student.",
+            source=AssumptionSource.PROFILE if days_from_profile else AssumptionSource.USER,
+            justification=(
+                f"Loaded from {profile.name}'s saved profile."
+                if days_from_profile
+                else "Explicitly stated by the student."
+            ),
             requires_confirmation=False,
         )
 
@@ -357,7 +455,11 @@ def _build_scenario_from_extraction(
             requires_confirmation=False,
         )
     else:
-        daily_essential = profile.default_daily_essential_pkr
+        daily_essential = (
+            saved_fs.essential_daily_expense_pkr
+            if saved_fs is not None
+            else profile.default_daily_essential_pkr
+        )
         _add_assumption(
             aid="asm_daily_essential",
             key="financial.essential_daily_expense_pkr",
@@ -365,11 +467,24 @@ def _build_scenario_from_extraction(
             value=daily_essential,
             unit="PKR",
             source=AssumptionSource.PROFILE,
-            justification=f"Using default daily essential expense from {profile.name}'s profile.",
-            requires_confirmation=True,
+            justification=(
+                f"Loaded from {profile.name}'s saved profile."
+                if saved_fs is not None
+                else f"Using default daily essential expense from {profile.name}'s profile."
+            ),
+            requires_confirmation=saved_fs is None,
         )
 
-    reserved_base = max(0, extracted.reserved_upcoming_payments_pkr or 0)
+    if extracted.reserved_upcoming_payments_pkr is not None:
+        reserved_base = max(0, extracted.reserved_upcoming_payments_pkr)
+        reserved_from_profile = False
+    elif saved_fs is not None:
+        reserved_base = max(0, saved_fs.reserved_upcoming_payments_pkr)
+        reserved_from_profile = saved_fs.reserved_upcoming_payments_pkr > 0
+    else:
+        reserved_base = 0
+        reserved_from_profile = False
+
     extra_expense = max(0, extracted.additional_expense_pkr or 0)
     reserved_total = reserved_base + extra_expense
     if reserved_total > 0:
@@ -379,19 +494,75 @@ def _build_scenario_from_extraction(
             label="Reserved & Unexpected Payments",
             value=reserved_total,
             unit="PKR",
-            source=AssumptionSource.USER,
+            source=(
+                AssumptionSource.PROFILE
+                if (reserved_from_profile and extra_expense == 0)
+                else AssumptionSource.USER
+            ),
             justification=(
-                f"Includes Rs. {reserved_base} reserved payments and Rs. {extra_expense} "
-                f"additional unexpected expense."
+                f"Loaded Rs. {reserved_base} reserved expenses from {profile.name}'s saved profile."
+                if (reserved_from_profile and extra_expense == 0)
+                else (
+                    f"Includes Rs. {reserved_base} reserved payments and Rs. {extra_expense} "
+                    f"additional unexpected expense."
+                )
             ),
             requires_confirmation=False,
         )
 
-    # 2. Tasks — bind both remaining_minutes and deadline to stable task.<task_id>.* keys
+    # 2. Tasks — merge saved personal profile tasks with extracted tasks (user text overrides matching title)
     tasks: list[AcademicTask] = []
     draft_tasks: list[dict[str, Any]] = []
     used_task_ids: set[str] = set()
     matched_ai_assumption_indices: set[int] = set()
+
+    extracted_task_titles = {
+        raw_task.title.strip().lower()
+        for raw_task in extracted.tasks
+        if raw_task.title.strip()
+    }
+    if personal_profile is not None:
+        for saved_task in personal_profile.tasks:
+            if saved_task.title.strip().lower() in extracted_task_titles:
+                # Student explicitly updated or re-stated this task in decision text
+                continue
+            saved_tid = _ensure_unique_id(saved_task.id, used_task_ids)
+            task_copy = saved_task.model_copy(update={"id": saved_tid})
+            tasks.append(task_copy)
+            draft_tasks.append(
+                {
+                    "id": task_copy.id,
+                    "title": task_copy.title,
+                    "course": task_copy.course,
+                    "total_duration_minutes": task_copy.total_duration_minutes,
+                    "completed_minutes": task_copy.completed_minutes,
+                    "deadline": task_copy.deadline.isoformat(),
+                    "mandatory": task_copy.mandatory,
+                    "splittable": task_copy.splittable,
+                    "min_chunk_minutes": task_copy.min_chunk_minutes,
+                    "priority": task_copy.priority,
+                }
+            )
+            _add_assumption(
+                aid=f"asm_{task_copy.id}_dur",
+                key=f"task.{task_copy.id}.remaining_minutes",
+                label=f"{task_copy.title} Remaining Effort",
+                value=task_copy.remaining_minutes,
+                unit="minutes",
+                source=AssumptionSource.PROFILE,
+                justification=f"Loaded from {profile.name}'s saved profile.",
+                requires_confirmation=False,
+            )
+            _add_assumption(
+                aid=f"asm_{task_copy.id}_deadline",
+                key=f"task.{task_copy.id}.deadline",
+                label=f"{task_copy.title} Deadline",
+                value=task_copy.deadline.isoformat(),
+                unit="PKT ISO-8601",
+                source=AssumptionSource.PROFILE,
+                justification=f"Saved deadline from {profile.name}'s profile.",
+                requires_confirmation=False,
+            )
 
     for idx, raw_task in enumerate(extracted.tasks, start=1):
         task_id = _ensure_unique_id(_slugify(raw_task.title, "task", idx), used_task_ids)
@@ -560,9 +731,14 @@ def _build_scenario_from_extraction(
             source=AssumptionSource.USER,
         )
 
-    # 4. Fixed commitments (caller-supplied + extracted, excluding duplicates of the optional activity)
-    commitments: list[FixedCommitment] = list(existing_commitments or [])
-    used_comm_ids = {c.id for c in commitments}
+    # 4. Fixed commitments (saved personal profile + caller-supplied + extracted)
+    commitments: list[FixedCommitment] = []
+    used_comm_ids: set[str] = set()
+    for base_comm in (
+        list(personal_profile.fixed_commitments) if personal_profile is not None else []
+    ) + list(existing_commitments or []):
+        cid = _ensure_unique_id(base_comm.id, used_comm_ids)
+        commitments.append(base_comm.model_copy(update={"id": cid}))
     for idx, raw_comm in enumerate(extracted.fixed_commitments, start=1):
         start_dt = _parse_pkt_iso(raw_comm.start_iso)
         end_dt = _parse_pkt_iso(raw_comm.end_iso)
@@ -1222,6 +1398,65 @@ def _ensure_editable_core_assumptions(
     return assumptions
 
 
+def _collect_option_caveats(
+    ai_opt: AIProposalOption | AIRevisedOption,
+    dec_opt: DecisionOption,
+    original_option: Optional[DecisionOption],
+    social_context: str = "",
+) -> list[str]:
+    """Collect explicit coordination and estimated-pricing caveats for an AI option.
+
+    Includes a deterministic Python safeguard: if a non-postponement timed option
+    shifts outside the student's originally requested time window, a coordination
+    notice is attached automatically even if the model omitted `requires_coordination`.
+    """
+    caveats: list[str] = []
+    coord_note = getattr(ai_opt, "coordination_note", "").strip()
+    req_coord = bool(getattr(ai_opt, "requires_coordination", False))
+    est_cost = bool(getattr(ai_opt, "estimated_cost_assumption", False))
+
+    if coord_note:
+        caveats.append(coord_note)
+    elif req_coord:
+        caveats.append(
+            "Requires rescheduling, agreement from others, or checking external availability."
+        )
+
+    # Deterministic check: detect rescheduling outside the user's requested window
+    if (
+        not dec_opt.is_postponement
+        and original_option is not None
+        and original_option.start_time is not None
+        and original_option.end_time is not None
+        and dec_opt.start_time is not None
+        and dec_opt.end_time is not None
+    ):
+        shifted_outside = (
+            dec_opt.start_time < original_option.start_time
+            or dec_opt.end_time > original_option.end_time
+        )
+        if shifted_outside and not any(
+            kw in " ".join(caveats).lower()
+            for kw in ("reschedul", "agree", "availab", "window", "confirm")
+        ):
+            orig_span = (
+                f"{original_option.start_time.strftime('%I:%M %p').lstrip('0')}–"
+                f"{original_option.end_time.strftime('%I:%M %p').lstrip('0')}"
+            )
+            caveats.append(
+                f"Scheduled outside your requested {orig_span} window — confirm availability "
+                f"and agreement with anyone else involved."
+            )
+
+    if est_cost and dec_opt.cost_pkr > 0:
+        if "estimate" not in " ".join(caveats).lower():
+            caveats.append(
+                f"Estimated price (Rs. {dec_opt.cost_pkr:,}) — confirm actual cost before committing."
+            )
+
+    return caveats
+
+
 def _run_stages_b_to_f(
     *,
     scenario: DecisionScenario,
@@ -1231,11 +1466,14 @@ def _run_stages_b_to_f(
     initial_audit_log: list[AuditEntry],
     metrics: AgentMetrics,
     use_existing_options_only: bool = False,
+    social_context: str = "",
+    flexibility_notes: Optional[list[str]] = None,
 ) -> AgentDecisionResult:
     """Run Stages B through F on an already-validated DecisionScenario."""
     ref_pkt = scenario.reference_time.astimezone(PKT_TZ)
     audit_log: list[AuditEntry] = list(initial_audit_log)
     option_sources: dict[str, OptionSource] = {}
+    option_caveats: dict[str, list[str]] = {}
     rejected_original_proposals: list[OptionEvaluation] = []
     original_request_ids: set[str] = set()
 
@@ -1275,6 +1513,10 @@ def _run_stages_b_to_f(
     active_options: list[DecisionOption] = []
     used_option_ids: set[str] = set()
     scenario_context = _scenario_to_prompt_context(scenario)
+    if social_context:
+        scenario_context["social_or_external_context"] = social_context
+    if flexibility_notes:
+        scenario_context["flexibility_notes"] = list(flexibility_notes)
 
     if use_existing_options_only or gemini_service is None:
         metrics.python_only_mode = True
@@ -1333,6 +1575,12 @@ def _run_stages_b_to_f(
                 option_sources[dec_opt.id] = OptionSource.AI
                 if ai_opt.category == "original_request":
                     original_request_ids.add(dec_opt.id)
+                else:
+                    caveats = _collect_option_caveats(
+                        ai_opt, dec_opt, original_option, social_context=social_context
+                    )
+                    if caveats:
+                        option_caveats[dec_opt.id] = caveats
 
             audit_log.append(
                 AuditEntry(
@@ -1527,6 +1775,11 @@ def _run_stages_b_to_f(
                     ai_rev, used_option_ids, AssumptionSource.AI_ESTIMATE
                 )
                 option_sources[rev_opt.id] = OptionSource.AI_REVISION
+                rev_caveats = _collect_option_caveats(
+                    ai_rev, rev_opt, original_option, social_context=social_context
+                )
+                if rev_caveats:
+                    option_caveats[rev_opt.id] = rev_caveats
                 revised_decision_options.append(rev_opt)
 
             kept_evaluations = [
@@ -1715,6 +1968,7 @@ def _run_stages_b_to_f(
         decision_result=decision_result,
         recommendation=recommendation,
         option_sources=option_sources,
+        option_caveats=option_caveats,
         assumptions=list(working_scenario.assumptions),
         rejected_original_proposals=rejected_original_proposals,
         revision_attempted=revision_attempted,
@@ -1737,6 +1991,7 @@ def run_decision_agent(
     reference_time: Optional[datetime] = None,
     gemini_service: Optional[GeminiService] = None,
     existing_commitments: Optional[list[FixedCommitment]] = None,
+    personal_profile: Optional[PersonalProfileData] = None,
 ) -> AgentDecisionResult:
     """Run the full Stages A-F agentic decision loop from natural English input."""
     if not user_text or not user_text.strip():
@@ -1776,7 +2031,9 @@ def run_decision_agent(
     # ------------------------------------------------------------------
     ext_res = service.extract_situation(
         user_text=user_text,
-        profile_context=_profile_to_extraction_context(selected_profile),
+        profile_context=_profile_to_extraction_context(
+            selected_profile, personal_profile=personal_profile
+        ),
         reference_time_iso=ref_pkt.isoformat(),
         reference_weekday=ref_pkt.strftime("%A"),
     )
@@ -1802,15 +2059,19 @@ def run_decision_agent(
                 },
             )
         )
+        failure_category = (
+            ResultOutcomeCategory.INVALID_AI_RESPONSE
+            if ext_res.error_code == "malformed_response"
+            else ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE
+        )
         return AgentDecisionResult(
             status=AgentStatus.PYTHON_ONLY_FALLBACK,
+            outcome_category=failure_category,
             missing_information=[
-                "structured financial state (balance, days until allowance, daily essentials)",
-                "structured academic tasks (durations and deadlines)",
-                "proposed option cost and duration",
+                "decision details (balance, daily essentials, remaining days, unexpected loss/delays, and tasks)"
             ],
             clarifying_questions=[
-                "AI free-text extraction is currently unavailable. Please select a one-click demo scenario or enter your balance, days until allowance, tasks, deadlines, and option cost/duration directly for Python-only analysis."
+                "AI analysis is temporarily unavailable. Retry AI Analysis or confirm your numbers in Manual Planning below to calculate locally with 0 AI calls."
             ],
             audit_log=audit_log,
             metrics=metrics,
@@ -1823,6 +2084,7 @@ def run_decision_agent(
             profile=selected_profile,
             reference_time=ref_pkt,
             existing_commitments=existing_commitments,
+            personal_profile=personal_profile,
         )
     )
 
@@ -1883,6 +2145,8 @@ def run_decision_agent(
         initial_audit_log=audit_log,
         metrics=metrics,
         use_existing_options_only=False,
+        social_context=extracted.social_or_external_context.strip(),
+        flexibility_notes=list(extracted.flexibility_notes),
     )
     final_result.metrics.total_elapsed_ms = int(
         (time.perf_counter() - workflow_start) * 1000
@@ -2361,4 +2625,221 @@ def apply_recovery_replan(
             "fallback_used": fallback_used,
             "audit_log": combined_audit,
         }
+    )
+
+
+def run_manual_fallback_plan(
+    *,
+    profile: StudentProfile,
+    current_balance_pkr: int,
+    essential_daily_expense_pkr: int,
+    days_until_allowance: int,
+    reserved_upcoming_payments_pkr: int = 0,
+    unexpected_loss_pkr: int = 0,
+    unexpected_time_lost_minutes: int = 0,
+    tasks: Optional[list[AcademicTask]] = None,
+    fixed_commitments: Optional[list[FixedCommitment]] = None,
+    proposed_activity_title: str = "",
+    proposed_activity_cost_pkr: int = 0,
+    proposed_activity_duration_minutes: int = 0,
+    reference_time: Optional[datetime] = None,
+    prior_result: Optional[AgentDecisionResult] = None,
+) -> AgentDecisionResult:
+    """Compute a deterministic manual fallback plan locally with ZERO Gemini calls.
+
+    Applies unexpected monetary losses directly against current balance (clamped at 0,
+    with any overflow carried into reserved dues) so losses are NEVER double-counted.
+    Preserves full academic scheduling and financial forecasts even when finances are
+    infeasible (e.g., cash shortfall), and retains prior failed AI audit entries.
+    """
+    if current_balance_pkr < 0 or essential_daily_expense_pkr < 0 or days_until_allowance < 0:
+        raise ValueError("Balance, daily essentials, and days until allowance must be non-negative.")
+    if reserved_upcoming_payments_pkr < 0 or unexpected_loss_pkr < 0 or unexpected_time_lost_minutes < 0:
+        raise ValueError("Reserved expenses, unexpected loss, and lost time must be non-negative.")
+
+    base_ref = (
+        reference_time.astimezone(PKT_TZ).replace(second=0, microsecond=0)
+        if reference_time is not None
+        else datetime.now(PKT_TZ).replace(second=0, microsecond=0)
+    )
+    effective_ref = base_ref + timedelta(minutes=unexpected_time_lost_minutes)
+
+    # Apply unexpected monetary loss ONCE (remaining cash = balance - loss; overflow only if loss > balance)
+    remaining_cash = max(0, current_balance_pkr - unexpected_loss_pkr)
+    loss_overflow = max(0, unexpected_loss_pkr - current_balance_pkr)
+    effective_reserved = reserved_upcoming_payments_pkr + loss_overflow
+
+    financial_state = FinancialState(
+        current_balance_pkr=remaining_cash,
+        days_until_allowance=days_until_allowance,
+        essential_daily_expense_pkr=essential_daily_expense_pkr,
+        reserved_upcoming_payments_pkr=effective_reserved,
+    )
+
+    options: list[DecisionOption] = []
+    option_sources: dict[str, OptionSource] = {}
+
+    clean_act_title = proposed_activity_title.strip()
+    if clean_act_title or proposed_activity_cost_pkr > 0 or proposed_activity_duration_minutes > 0:
+        act_opt = DecisionOption(
+            id="opt_manual_activity",
+            title=clean_act_title or "Proposed Activity",
+            description="Manually entered activity option.",
+            cost_pkr=max(0, int(proposed_activity_cost_pkr)),
+            duration_minutes=max(0, int(proposed_activity_duration_minutes)),
+            is_postponement=False,
+            source=AssumptionSource.USER,
+        )
+        options.append(act_opt)
+        option_sources[act_opt.id] = OptionSource.PYTHON_FALLBACK
+
+    focus_opt = DecisionOption(
+        id="opt_manual_focus",
+        title="Focus on Deadlines & Essential Budget",
+        description="Local manual fallback plan prioritizing mandatory deadlines and essential living expenses.",
+        cost_pkr=0,
+        duration_minutes=0,
+        is_postponement=True,
+        source=AssumptionSource.CALCULATED,
+    )
+    options.append(focus_opt)
+    option_sources[focus_opt.id] = OptionSource.PYTHON_FALLBACK
+
+    scenario_assumptions: list[Assumption] = []
+    if unexpected_loss_pkr > 0:
+        scenario_assumptions.append(
+            Assumption(
+                id="asm_manual_balance",
+                key="financial.current_balance_pkr",
+                label="Remaining Cash After Unexpected Loss",
+                value=remaining_cash,
+                unit="PKR",
+                source=AssumptionSource.USER,
+                justification=(
+                    f"Rs. {current_balance_pkr:,} starting balance minus Rs. {unexpected_loss_pkr:,} "
+                    f"unexpected loss entered manually (not double-counted in reserved expenses)."
+                ),
+                requires_confirmation=False,
+                editable=True,
+            )
+        )
+
+    scenario = DecisionScenario(
+        id="manual_fallback_scenario",
+        title=f"{profile.name}'s Manual Fallback Plan",
+        description="Locally calculated decision plan (Python-only manual fallback, 0 AI calls).",
+        reference_time=effective_ref,
+        profile=profile,
+        financial_state=financial_state,
+        tasks=list(tasks or []),
+        fixed_commitments=list(fixed_commitments or []),
+        options=options,
+        assumptions=scenario_assumptions,
+    )
+    scenario = scenario.model_copy(
+        update={"assumptions": _ensure_editable_core_assumptions(scenario)}
+    )
+
+    evaluations = [evaluate_option(scenario, opt, verify=True) for opt in scenario.options]
+    verified = [
+        ev for ev in evaluations if ev.verification.status == VerificationStatus.VERIFIED
+    ]
+
+    if verified:
+        recommendation = select_recommended_option(
+            evaluations,
+            user_preferences=[],
+            option_sources=option_sources,
+        )
+        final_status = AgentStatus.PYTHON_ONLY_FALLBACK
+        outcome_cat = ResultOutcomeCategory.DETERMINISTIC_FALLBACK
+    else:
+        focus_eval = evaluations[-1]
+        fc = focus_eval.financial_forecast
+        parts: list[str] = []
+        if not focus_eval.financial_feasible:
+            parts.append(
+                f"Financial shortfall of Rs. {fc.shortfall_pkr:,} before allowance "
+                f"(remaining cash Rs. {fc.current_balance_pkr:,} vs Rs. {fc.total_essential_expenses_pkr:,} "
+                f"essentials + Rs. {fc.reserved_upcoming_payments_pkr:,} reserved)."
+            )
+        if focus_eval.academic_feasible:
+            if focus_eval.task_outcomes:
+                min_slack = min(o.slack_minutes for o in focus_eval.task_outcomes)
+                parts.append(
+                    f"Academic schedule is feasible: all {len(focus_eval.task_outcomes)} task(s) "
+                    f"can finish on time ({min_slack} min minimum slack). Check My Schedule and Financial Outlook below."
+                )
+            else:
+                parts.append("No academic deadline conflicts detected.")
+        else:
+            parts.append(_explain_unsolvable_honestly(scenario, evaluations))
+
+        recommendation = AgentRecommendation(
+            recommended_option_id=None,
+            recommended_option_title=None,
+            source=OptionSource.PYTHON_FALLBACK,
+            explanation=" ".join(parts),
+            decision_factors=[
+                "Calculated locally via Python manual fallback (0 AI calls).",
+                f"Remaining cash: Rs. {fc.current_balance_pkr:,}; Essentials: Rs. {fc.total_essential_expenses_pkr:,}; "
+                f"Reserved: Rs. {fc.reserved_upcoming_payments_pkr:,}; Shortfall: Rs. {fc.shortfall_pkr:,}.",
+                "Academic deadlines: feasible." if focus_eval.academic_feasible else "Academic deadlines: conflict detected.",
+            ],
+        )
+        final_status = AgentStatus.NO_FEASIBLE_SOLUTION
+        outcome_cat = ResultOutcomeCategory.GENUINE_INFEASIBILITY
+
+    prior_audit = list(prior_result.audit_log) if prior_result is not None else []
+    prior_metrics = (
+        prior_result.metrics.model_copy(update={"python_only_mode": True})
+        if prior_result is not None
+        else AgentMetrics(python_only_mode=True)
+    )
+
+    manual_entry = AuditEntry(
+        timestamp=effective_ref,
+        stage="manual_fallback",
+        option_id=recommendation.recommended_option_id,
+        status="COMPLETED" if verified else "INFEASIBLE",
+        summary=(
+            f"Manual local calculation (0 AI calls): remaining cash Rs. {remaining_cash:,} "
+            f"(starting Rs. {current_balance_pkr:,} − Rs. {unexpected_loss_pkr:,} unexpected loss), "
+            f"essentials Rs. {essential_daily_expense_pkr * days_until_allowance:,}, "
+            f"reserved Rs. {effective_reserved:,}, {len(scenario.tasks)} task(s)."
+        ),
+        details={
+            "gemini_calls_made": 0,
+            "starting_balance_pkr": current_balance_pkr,
+            "unexpected_loss_pkr": unexpected_loss_pkr,
+            "remaining_cash_pkr": remaining_cash,
+            "unexpected_time_lost_minutes": unexpected_time_lost_minutes,
+            "task_count": len(scenario.tasks),
+        },
+    )
+    audit_log = [*prior_audit, manual_entry]
+
+    decision_result = DecisionResult(
+        scenario_id=scenario.id,
+        reference_time=scenario.reference_time,
+        recommended_option_id=recommendation.recommended_option_id,
+        has_feasible_option=len(verified) > 0,
+        option_evaluations=evaluations,
+        assumptions=list(scenario.assumptions),
+        audit_log=audit_log,
+        summary=recommendation.explanation,
+    )
+
+    return AgentDecisionResult(
+        status=final_status,
+        outcome_category=outcome_cat,
+        scenario=scenario,
+        decision_result=decision_result,
+        recommendation=recommendation,
+        option_sources=option_sources,
+        assumptions=list(scenario.assumptions),
+        fallback_used=True,
+        manual_fallback_used=True,
+        audit_log=audit_log,
+        metrics=prior_metrics,
     )

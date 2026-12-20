@@ -35,6 +35,7 @@ University students routinely face everyday trade-offs—whether to attend a soc
 - **Interactive Plotly Visuals:**
   - **My Schedule:** `Asia/Karachi` (PKT) timeline handling overnight sleep/work blocks cleanly, plus chronological agenda and per-task deadline slack.
   - **Financial Outlook:** Option balance comparison bar chart (highlighting shortfalls) and day-by-day projected cash runway.
+- **Personalized Student Profiles & Portable JSON Save/Load:** Students can create and edit their own personal profile (budget, daily essentials, allowance countdown, reserved dues, bedtime/wake-up sleep window, academic tasks, and fixed commitments) without registration or a database, download it as `unibalance_profile.json`, and re-upload it in a future session—with zero Gemini calls and complete isolation from synthetic demo profiles.
 - **One-Click Synthetic Demos:** Instant Python-only scenarios requiring no API key.
 
 ---
@@ -82,6 +83,7 @@ UniBalance-AI/
 ├── app.py                   # Streamlit entry point
 ├── core/
 │   ├── schemas.py           # Pydantic v2 domain models & validators
+│   ├── profiles.py          # Personal student profile models, baseline math & portable JSON I/O
 │   ├── engine.py            # Deterministic EDF scheduler, finance & recovery engine
 │   ├── verifier.py          # Independent plan verifier & deterministic fallback
 │   └── agent.py             # Stages A-F orchestration, ranking & zero-API recalculation
@@ -90,7 +92,8 @@ UniBalance-AI/
 │   └── voice_service.py     # Lazy offline faster-whisper service (in-memory decode)
 ├── ui/
 │   ├── dashboard.py         # KPIs, option cards, Plotly charts, assumptions, audit, recovery
-│   ├── voice_input.py       # Voice/text controls, profile management & session-state helpers
+│   ├── profile_manager.py   # Custom profile create/edit/load/download UI & session helpers
+│   ├── voice_input.py       # Voice/text controls, profile selector & session-state helpers
 │   └── styles.py            # Light SaaS theme CSS, HTML escaping & formatters
 ├── data/
 │   ├── profiles.json        # Three anonymized synthetic Pakistani student profiles
@@ -207,9 +210,11 @@ Automated tests run completely offline using mocked Gemini and Whisper dependenc
 ### Privacy & Data Handling
 - **Voice transcription:** English recordings are decoded in memory and transcribed on the application server using offline `faster-whisper` (`base`, CPU). Audio is never permanently stored on disk and never sent to Gemini or external speech APIs.
 - **AI processing:** Only the final text explicitly submitted via **Analyze Decision** (or **Run AI Analysis**) is sent to the Gemini API.
-- **Session isolation:** Transcripts, recordings, and decision results stay isolated in per-user `st.session_state` (only the read-only Whisper model resource is shared via `@st.cache_resource`).
+- **Custom profiles & portable JSON:** Personal profiles live only in your active browser session (`st.session_state`) and are never written to the repository, server disk, or a shared database. Use **Download Profile** to save a local `unibalance_profile.json` copy (strictly versioned, Pydantic-validated, containing no API keys, audio, or AI responses) and **Load Profile** to restore it later. Because the exported JSON file contains your personal finances and schedule, keep it private.
+- **Session isolation:** Custom profiles, transcripts, recordings, and decision results stay isolated in per-user `st.session_state` (only the read-only Whisper model resource is shared via `@st.cache_resource`).
 
 ### Current Limitations
+- **Session-only persistence:** Without a login or database, closing or refreshing the browser session clears your in-memory custom profile unless you downloaded `unibalance_profile.json`.
 - **English only:** Voice transcription and extraction currently target English input.
 - **Greedy EDF scheduling:** Earliest Deadline First is exact for freely splittable tasks, but with non-splittable tasks or chunk constraints it acts as a fast deterministic heuristic rather than an NP-hard bin-packing solver; it reports unplaceable tasks honestly instead of fabricating feasibility.
 - **Cloud voice latency & memory:** On constrained free-tier cloud containers (~1 GB RAM), the first voice transcription downloads and loads the `faster-whisper` `base` model on CPU; text input remains fully usable if Whisper is unavailable or memory-constrained.

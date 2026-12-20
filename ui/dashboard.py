@@ -8,7 +8,7 @@ HTML blocks is escaped via `escape_text`.
 from __future__ import annotations
 
 from collections.abc import MutableMapping
-from datetime import date, datetime, time as dt_time
+from datetime import date, datetime, time as dt_time, timedelta
 from typing import Any, Optional
 
 import pandas as pd
@@ -19,10 +19,20 @@ from core.agent import (
     AgentDecisionResult,
     AgentStatus,
     OptionSource,
+    ResultOutcomeCategory,
     apply_recovery_replan,
+    classify_agent_outcome,
     recalculate_decision_with_assumptions,
+    run_manual_fallback_plan,
+)
+from core.profiles import (
+    CUSTOM_PROFILE_ID,
+    PersonalProfileData,
+    evaluate_custom_profile_baseline,
+    make_stable_slug,
 )
 from core.schemas import (
+    AcademicTask,
     Assumption,
     AssumptionSource,
     AuditEntry,
@@ -30,6 +40,7 @@ from core.schemas import (
     DecisionScenario,
     OptionEvaluation,
     PKT_TZ,
+    StudentProfile,
     VerificationStatus,
 )
 from ui.styles import (
@@ -60,6 +71,9 @@ KEY_RECOVERY_EXTRA_PKR = "ub_recovery_extra_pkr"
 KEY_ASSUMPTION_FORM_VERSION = "ub_assumption_form_version"
 KEY_SCHEDULE_SELECTED_OPTION = "ub_schedule_selected_option"
 KEY_SCHEDULE_PENDING_OPTION = "ub_schedule_pending_option"
+KEY_MANUAL_FALLBACK_TASKS = "ub_manual_fallback_tasks"
+KEY_MANUAL_FALLBACK_INIT_SIG = "ub_manual_fallback_init_sig"
+KEY_MANUAL_TASK_ADDER_VERSION = "ub_manual_task_adder_version"
 
 _BLOCK_CATEGORY_LABELS: dict[BlockType, str] = {
     BlockType.ACADEMIC_TASK: "Academic Work",
@@ -86,6 +100,7 @@ _AUDIT_STAGE_TITLES: dict[str, str] = {
     "ai_revision": "AI Plan Revision",
     "revision_verification": "Revised Plan Verification",
     "deterministic_fallback": "Python Deterministic Fallback",
+    "manual_fallback": "Manual Planning Fallback (Local)",
     "final_recommendation": "Final Recommendation",
     "assumption_recalculation": "Local Assumption Recalculation",
     "recovery_replan": "Adaptive Recovery Replan",
@@ -494,14 +509,67 @@ def format_audit_entry_human(entry: AuditEntry) -> dict[str, Any]:
 
 
 def render_recommended_decision(result: AgentDecisionResult) -> None:
-    """Render Section A: Prominent Recommended Decision card."""
+    """Render Section A: Prominent Recommended Decision or honest failure/input card."""
     import streamlit as st
 
     rec = result.recommendation
     ev = get_focus_evaluation(result)
     unconfirmed = get_unconfirmed_assumptions(result)
+    outcome = classify_agent_outcome(result)
 
-    if result.status == AgentStatus.NEEDS_INPUT:
+    if outcome == ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE:
+        err_detail = (
+            f"Service notice: {result.metrics.gemini_error}"
+            if result.metrics.gemini_error
+            else "The AI service could not be reached in time."
+        )
+        st.markdown(
+            (
+                '<div class="ub-rec-card ub-rec-amber">'
+                '<div class="ub-rec-top">'
+                '<span class="ub-rec-eyebrow" style="color:#B45309;">AI Service Unavailable</span>'
+                f'{status_badge_html("AI Temporarily Unavailable", "amber")}'
+                "</div>"
+                '<div class="ub-rec-title">AI analysis is temporarily unavailable</div>'
+                '<p class="ub-rec-body">'
+                "Your input and selected profile have been preserved. "
+                "Click <strong>Retry AI Analysis</strong> above or continue below using "
+                "<strong>Manual Planning</strong> (calculated locally with 0 AI calls)."
+                "</p>"
+                f'<p class="ub-profile-hint" style="margin:0.35rem 0 0 0;">{escape_text(err_detail)}</p>'
+                "</div>"
+            ),
+            unsafe_allow_html=True,
+        )
+        return
+
+    if outcome == ResultOutcomeCategory.INVALID_AI_RESPONSE:
+        err_detail = (
+            f"Validation notice: {result.metrics.gemini_error}"
+            if result.metrics.gemini_error
+            else "The AI returned a response that failed local schema validation."
+        )
+        st.markdown(
+            (
+                '<div class="ub-rec-card ub-rec-amber">'
+                '<div class="ub-rec-top">'
+                '<span class="ub-rec-eyebrow" style="color:#B45309;">Invalid AI Response</span>'
+                f'{status_badge_html("Invalid AI Response", "amber")}'
+                "</div>"
+                '<div class="ub-rec-title">AI returned an unreadable response</div>'
+                '<p class="ub-rec-body">'
+                "Your input and selected profile have been preserved. "
+                "Click <strong>Retry AI Analysis</strong> above or continue below using "
+                "<strong>Manual Planning</strong> (calculated locally with 0 AI calls)."
+                "</p>"
+                f'<p class="ub-profile-hint" style="margin:0.35rem 0 0 0;">{escape_text(err_detail)}</p>'
+                "</div>"
+            ),
+            unsafe_allow_html=True,
+        )
+        return
+
+    if outcome == ResultOutcomeCategory.MISSING_REQUIRED_INFO:
         st.markdown(
             f"""
             <div class="ub-rec-card ub-rec-amber">
@@ -529,17 +597,22 @@ def render_recommended_decision(result: AgentDecisionResult) -> None:
             if rec is not None
             else "No evaluated option satisfied all academic and financial constraints."
         )
+        extra_badge = (
+            f" {status_badge_html('Local Manual Plan · 0 AI calls', 'blue')}"
+            if result.manual_fallback_used
+            else ""
+        )
         st.markdown(
-            f"""
-            <div class="ub-rec-card ub-rec-red">
-                <div class="ub-rec-top">
-                    <span class="ub-rec-eyebrow" style="color:#B91C1C;">Constraint Alert</span>
-                    {status_badge_html("No Feasible Plan", "red")}
-                </div>
-                <div class="ub-rec-title">No verified feasible option under current constraints</div>
-                <p class="ub-rec-body">{escape_text(reason)}</p>
-            </div>
-            """,
+            (
+                '<div class="ub-rec-card ub-rec-red">'
+                '<div class="ub-rec-top">'
+                '<span class="ub-rec-eyebrow" style="color:#B91C1C;">Constraint Alert</span>'
+                f'<div>{status_badge_html("No Feasible Plan", "red")}{extra_badge}</div>'
+                "</div>"
+                '<div class="ub-rec-title">No verified feasible option under current constraints</div>'
+                f'<p class="ub-rec-body">{escape_text(reason)}</p>'
+                "</div>"
+            ),
             unsafe_allow_html=True,
         )
         return
@@ -548,7 +621,11 @@ def render_recommended_decision(result: AgentDecisionResult) -> None:
     badge_label, badge_tone = verification_tone(
         ev.verification.status, unconfirmed=len(unconfirmed) > 0
     )
-    src_label = friendly_option_source(result.option_sources.get(ev.option.id))
+    src_label = (
+        "Local Manual Plan (0 AI calls)"
+        if result.manual_fallback_used
+        else friendly_option_source(result.option_sources.get(ev.option.id))
+    )
     card_modifier = "ub-rec-amber" if badge_tone == "amber" else ""
 
     # Derive concise trade-off, financial, and academic consequences
@@ -603,7 +680,13 @@ def render_recommended_decision(result: AgentDecisionResult) -> None:
         unsafe_allow_html=True,
     )
 
-    # Conditional verification notice & warnings
+    # Conditional verification notice, coordination caveats & warnings
+    rec_caveats = result.option_caveats.get(ev.option.id, [])
+    if rec_caveats:
+        st.info(
+            "**Requires coordination / estimate check:** " + " · ".join(rec_caveats)
+        )
+
     if unconfirmed:
         labels = ", ".join(a.label for a in unconfirmed)
         st.warning(
@@ -686,7 +769,11 @@ def render_option_comparison(result: AgentDecisionResult) -> None:
             ev.verification.status,
             unconfirmed=unconfirmed_exist and not is_rej,
         )
-        src_label = friendly_option_source(result.option_sources.get(ev.option.id))
+        src_label = (
+        "Local Manual Plan (0 AI calls)"
+        if result.manual_fallback_used
+        else friendly_option_source(result.option_sources.get(ev.option.id))
+    )
 
         badges = ""
         if is_rec:
@@ -717,6 +804,15 @@ def render_option_comparison(result: AgentDecisionResult) -> None:
             acad_tone = "tone-red"
 
         opp = compute_option_opportunity_cost(ev, evals)
+        caveats = result.option_caveats.get(ev.option.id, [])
+        if caveats and not is_rej:
+            badges += " " + status_badge_html("Needs coordination", "amber")
+        caveat_html = ""
+        if caveats:
+            caveat_html = (
+                f'<div class="ub-opt-caveat"><strong>Note:</strong> '
+                f"{escape_text(' · '.join(caveats))}</div>"
+            )
         reason_html = ""
         extra_reasons: list[str] = []
         if is_rej and ev.verification.rejection_reasons:
@@ -733,43 +829,31 @@ def render_option_comparison(result: AgentDecisionResult) -> None:
                 + "</div>"
             )
 
+        footer_html = "".join(part for part in (caveat_html, reason_html) if part)
+
         with col:
             st.markdown(
-                f"""
-                <div class="ub-opt-card {card_cls}">
-                    <div class="ub-opt-header">{badges}</div>
-                    <div class="ub-opt-title">{escape_text(ev.option.title)}</div>
-                    <div class="ub-opt-row">
-                        <span class="ub-opt-k">Activity cost</span>
-                        <span class="ub-opt-v">{escape_text(format_pkr(ev.option.cost_pkr))}</span>
-                    </div>
-                    <div class="ub-opt-row">
-                        <span class="ub-opt-k">Activity duration</span>
-                        <span class="ub-opt-v">{escape_text(format_minutes(ev.option.duration_minutes))}</span>
-                    </div>
-                    <div class="ub-opt-row">
-                        <span class="ub-opt-k">Projected balance</span>
-                        <span class="ub-opt-v {bal_tone}">{escape_text(format_pkr(f.projected_remaining_balance_pkr, signed=True))}</span>
-                    </div>
-                    <div class="ub-opt-row">
-                        <span class="ub-opt-k">Deadline impact</span>
-                        <span class="ub-opt-v {acad_tone}">{escape_text(deadline_impact)}</span>
-                    </div>
-                    <div class="ub-opt-row">
-                        <span class="ub-opt-k">Remaining free time</span>
-                        <span class="ub-opt-v">{escape_text(format_minutes(ev.remaining_free_minutes))}</span>
-                    </div>
-                    <div class="ub-opt-row">
-                        <span class="ub-opt-k">Financial / Academic</span>
-                        <span class="ub-opt-v">
-                            <span class="{fin_tone}">{escape_text(fin_text)}</span> ·
-                            <span class="{acad_tone}">{escape_text(acad_text)}</span>
-                        </span>
-                    </div>
-                    <div class="ub-opt-opp">{escape_text(opp["summary"])}</div>
-                    {reason_html}
-                </div>
-                """,
+                (
+                    f'<div class="ub-opt-card {card_cls}">'
+                    f'<div class="ub-opt-header">{badges}</div>'
+                    f'<div class="ub-opt-title">{escape_text(ev.option.title)}</div>'
+                    f'<div class="ub-opt-row"><span class="ub-opt-k">Activity cost</span>'
+                    f'<span class="ub-opt-v">{escape_text(format_pkr(ev.option.cost_pkr))}</span></div>'
+                    f'<div class="ub-opt-row"><span class="ub-opt-k">Activity duration</span>'
+                    f'<span class="ub-opt-v">{escape_text(format_minutes(ev.option.duration_minutes))}</span></div>'
+                    f'<div class="ub-opt-row"><span class="ub-opt-k">Projected balance</span>'
+                    f'<span class="ub-opt-v {bal_tone}">{escape_text(format_pkr(f.projected_remaining_balance_pkr, signed=True))}</span></div>'
+                    f'<div class="ub-opt-row"><span class="ub-opt-k">Deadline impact</span>'
+                    f'<span class="ub-opt-v {acad_tone}">{escape_text(deadline_impact)}</span></div>'
+                    f'<div class="ub-opt-row"><span class="ub-opt-k">Remaining free time</span>'
+                    f'<span class="ub-opt-v">{escape_text(format_minutes(ev.remaining_free_minutes))}</span></div>'
+                    f'<div class="ub-opt-row"><span class="ub-opt-k">Financial / Academic</span>'
+                    f'<span class="ub-opt-v"><span class="{fin_tone}">{escape_text(fin_text)}</span> · '
+                    f'<span class="{acad_tone}">{escape_text(acad_text)}</span></span></div>'
+                    f'<div class="ub-opt-opp">{escape_text(opp["summary"])}</div>'
+                    f"{footer_html}"
+                    f"</div>"
+                ),
                 unsafe_allow_html=True,
             )
             if is_rej and extra_reasons:
@@ -905,6 +989,11 @@ def render_schedule_tab(
             task_rows.append(
                 {
                     "Task": o.title,
+                    "Finishes (PKT)": (
+                        format_pkt_datetime(o.completion_time)
+                        if o.completion_time is not None
+                        else "—"
+                    ),
                     "Deadline (PKT)": format_pkt_datetime(o.deadline),
                     "Pending": format_minutes(o.required_minutes),
                     "Scheduled": format_minutes(o.scheduled_minutes),
@@ -1307,17 +1396,47 @@ def render_audit_tab(result: AgentDecisionResult) -> None:
     # Collapsed Technical Metadata panel
     m = result.metrics
     with st.expander("Technical Metadata", expanded=False):
-        t1, t2, t3 = st.columns(3)
-        t1.metric("AI Model(s)", ", ".join(m.models_used) if m.models_used else "None (Python-only)")
-        t2.metric("API Requests", f"{m.actual_api_requests} ({m.logical_gemini_calls} logical)")
-        t3.metric("Total Duration", f"{m.total_elapsed_ms / 1000.0:.2f}s")
+        t1, t2, t3, t4 = st.columns(4)
+        attempted_label = ", ".join(m.models_attempted) if m.models_attempted else "None"
+        succeeded_label = (
+            ", ".join(m.models_used) if m.models_used else "None (Python-only)"
+        )
+        t1.metric("Models Attempted", attempted_label)
+        t2.metric("Model(s) Succeeded", succeeded_label)
+        t3.metric("API Requests", f"{m.actual_api_requests} ({m.logical_gemini_calls} logical)")
+        t4.metric("Total Duration", f"{m.total_elapsed_ms / 1000.0:.2f}s")
 
+        outcome_cat = classify_agent_outcome(result)
         st.markdown(
+            f"- **Outcome classification:** `{outcome_cat.value}`\n"
             f"- **Revision attempted:** {'Yes' if result.revision_attempted else 'No'} "
             f"(succeeded: {'Yes' if result.revision_succeeded else 'No'})\n"
             f"- **Deterministic fallback used:** {'Yes' if result.fallback_used else 'No'}\n"
+            f"- **Manual fallback used:** {'Yes' if result.manual_fallback_used else 'No'}\n"
             f"- **Python-only mode:** {'Yes' if m.python_only_mode else 'No'}"
         )
+        if m.request_log:
+            attempt_rows = [
+                {
+                    "Stage": str(row.get("stage", "")),
+                    "Model": str(row.get("model", "")),
+                    "Outcome": str(row.get("outcome", "ok" if row.get("ok") else "failed")),
+                    "HTTP": "" if row.get("http_status") is None else str(row.get("http_status")),
+                    "Duration (ms)": int(row.get("elapsed_ms", 0)),
+                    "Fallback / Error": str(
+                        row.get("fallback_reason")
+                        or row.get("error_code")
+                        or ("Succeeded" if row.get("ok") else "")
+                    ),
+                }
+                for row in m.request_log
+            ]
+            st.markdown("**Per-Attempt API Telemetry**")
+            st.dataframe(
+                pd.DataFrame(attempt_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
         if m.gemini_error:
             st.warning(f"Last sanitized AI notice: {m.gemini_error}")
 
@@ -1431,6 +1550,362 @@ def render_adaptive_recovery_section(state: MutableMapping[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Manual Fallback Planning Form (When AI Extraction Is Unavailable)
+# ---------------------------------------------------------------------------
+
+
+def render_manual_fallback_panel(
+    result: AgentDecisionResult,
+    state: MutableMapping[str, Any],
+    *,
+    selected_profile: Optional[StudentProfile] = None,
+    personal_profile: Optional[PersonalProfileData] = None,
+) -> None:
+    """Render compact local planning form prefilled from active profile (0 AI calls)."""
+    import streamlit as st
+
+    preserved_text = str(state.get("ub_decision_text", "")).strip()
+    if preserved_text:
+        st.markdown(
+            (
+                '<div class="ub-readonly-profile" style="display:block;">'
+                '<div class="ub-rec-fact-label" style="margin-bottom:0.2rem;">'
+                "Your Preserved Input (not yet extracted by AI)"
+                "</div>"
+                f'<div style="font-size:0.88rem;color:#0F172A;">{escape_text(preserved_text)}</div>'
+                "</div>"
+            ),
+            unsafe_allow_html=True,
+        )
+
+    active_personal = (
+        personal_profile
+        if (
+            personal_profile is not None
+            and (selected_profile is None or selected_profile.id == CUSTOM_PROFILE_ID)
+        )
+        else None
+    )
+    active_profile = (
+        active_personal.profile if active_personal is not None else selected_profile
+    )
+
+    if active_personal is not None:
+        base = evaluate_custom_profile_baseline(active_personal)
+        fc = base["financial_forecast"]
+        fs = active_personal.financial_state
+        surplus_txt = (
+            f"+Rs. {fc.surplus_pkr:,} surplus"
+            if fc.shortfall_pkr == 0
+            else f"-Rs. {fc.shortfall_pkr:,} shortfall"
+        )
+        st.info(
+            f"**Saved Profile Baseline ({active_personal.profile.name} — Verified Locally, before new text details):** "
+            f"Balance Rs. {fs.current_balance_pkr:,} · Essentials Rs. {fs.essential_daily_expense_pkr:,}/day × "
+            f"{fs.days_until_allowance}d · Reserved Rs. {fs.reserved_upcoming_payments_pkr:,} · "
+            f"Baseline {surplus_txt} · {len(active_personal.tasks)} saved task(s) · "
+            f"{len(active_personal.fixed_commitments)} commitment(s)."
+        )
+    elif active_profile is not None:
+        st.info(
+            f"**Selected Profile Defaults ({active_profile.name}):** "
+            f"Daily essentials Rs. {active_profile.default_daily_essential_pkr:,}/day · "
+            f"Protected sleep {active_profile.min_sleep_minutes // 60}h. "
+            "Enter your actual current balance, remaining days, and tasks below."
+        )
+
+    if active_profile is None:
+        st.warning("Select a student profile above or return home to continue.")
+        return
+
+    now_pkt = datetime.now(PKT_TZ).replace(second=0, microsecond=0)
+    tomorrow_date = (now_pkt + timedelta(days=1)).date()
+
+    # Initialize editable manual task list once per failure instance from saved personal profile
+    init_sig = (id(result), active_profile.id)
+    if state.get(KEY_MANUAL_FALLBACK_INIT_SIG) != init_sig:
+        state[KEY_MANUAL_FALLBACK_INIT_SIG] = init_sig
+        state[KEY_MANUAL_FALLBACK_TASKS] = (
+            [
+                {
+                    "id": t.id,
+                    "title": t.title,
+                    "remaining_minutes": t.remaining_minutes,
+                    "deadline_iso": t.deadline.astimezone(PKT_TZ).isoformat(),
+                    "priority": t.priority,
+                }
+                for t in active_personal.tasks
+            ]
+            if active_personal is not None
+            else []
+        )
+        state[KEY_MANUAL_TASK_ADDER_VERSION] = (
+            int(state.get(KEY_MANUAL_TASK_ADDER_VERSION, 0)) + 1
+        )
+
+    st.markdown('<div class="ub-section-title">Manual Planning Fallback</div>', unsafe_allow_html=True)
+    st.caption(
+        "Because AI extraction could not run, confirm any new expenses, unexpected losses, "
+        "or deadlines below to calculate your schedule and budget locally with 0 AI calls."
+    )
+
+    default_bal = active_personal.financial_state.current_balance_pkr if active_personal else 0
+    default_daily = (
+        active_personal.financial_state.essential_daily_expense_pkr
+        if active_personal
+        else active_profile.default_daily_essential_pkr
+    )
+    default_days = active_personal.financial_state.days_until_allowance if active_personal else 0
+    default_res = (
+        active_personal.financial_state.reserved_upcoming_payments_pkr if active_personal else 0
+    )
+
+    f1, f2, f3, f4 = st.columns(4)
+    bal_val = int(
+        f1.number_input(
+            "Available Balance (PKR)",
+            min_value=0,
+            max_value=10_000_000,
+            value=int(default_bal),
+            step=100,
+            key="ub_mf_balance",
+        )
+    )
+    daily_val = int(
+        f2.number_input(
+            "Daily Essentials (PKR)",
+            min_value=0,
+            max_value=500_000,
+            value=int(default_daily),
+            step=50,
+            key="ub_mf_daily",
+        )
+    )
+    days_val = int(
+        f3.number_input(
+            "Remaining Days",
+            min_value=0,
+            max_value=365,
+            value=int(default_days),
+            step=1,
+            key="ub_mf_days",
+        )
+    )
+    res_val = int(
+        f4.number_input(
+            "Reserved Expenses (PKR)",
+            min_value=0,
+            max_value=10_000_000,
+            value=int(default_res),
+            step=100,
+            key="ub_mf_reserved",
+        )
+    )
+
+    d1, d2 = st.columns(2)
+    loss_val = int(
+        d1.number_input(
+            "Unexpected Money Lost / Extra Expense (PKR)",
+            min_value=0,
+            max_value=10_000_000,
+            value=0,
+            step=100,
+            key="ub_mf_unexpected_loss",
+            help="Subtracted once from your available balance (never double-counted in reserved expenses).",
+        )
+    )
+    time_lost_val = int(
+        d2.number_input(
+            "Unexpected Time Lost (minutes)",
+            min_value=0,
+            max_value=1440,
+            value=0,
+            step=15,
+            key="ub_mf_time_lost",
+        )
+    )
+
+    # Live deterministic financial preview (exact formula, 0 AI calls)
+    rem_cash = max(0, bal_val - loss_val)
+    overflow = max(0, loss_val - bal_val)
+    eff_res = res_val + overflow
+    ess_total = daily_val * days_val
+    proj_bal = rem_cash - ess_total - eff_res
+    if proj_bal >= 0:
+        st.caption(
+            f"Local preview: Remaining cash **Rs. {rem_cash:,}** · Essentials **Rs. {ess_total:,}** · "
+            f"Reserved **Rs. {eff_res:,}** → **+Rs. {proj_bal:,} surplus**"
+        )
+    else:
+        st.caption(
+            f"Local preview: Remaining cash **Rs. {rem_cash:,}** · Essentials **Rs. {ess_total:,}** · "
+            f"Reserved **Rs. {eff_res:,}** → **-Rs. {abs(proj_bal):,} shortfall**"
+        )
+
+    # Academic Tasks (prefilled + add/remove)
+    st.markdown("**Academic Tasks & Deadlines**")
+    manual_tasks: list[dict[str, Any]] = list(state.get(KEY_MANUAL_FALLBACK_TASKS, []))
+    if manual_tasks:
+        for idx, t_item in enumerate(manual_tasks):
+            tc1, tc2 = st.columns([4.5, 1.0], vertical_alignment="center")
+            dl_dt = datetime.fromisoformat(t_item["deadline_iso"]).astimezone(PKT_TZ)
+            tc1.markdown(
+                f"- **{t_item['title']}** — {format_minutes(int(t_item['remaining_minutes']))} · "
+                f"Due {format_pkt_datetime(dl_dt)}"
+            )
+            if tc2.button(
+                "Remove",
+                key=f"ub_mf_rm_task_{idx}_{t_item['id']}",
+                use_container_width=True,
+            ):
+                state[KEY_MANUAL_FALLBACK_TASKS] = [
+                    x for i, x in enumerate(manual_tasks) if i != idx
+                ]
+                st.rerun()
+    else:
+        st.caption("No academic tasks listed yet. Add any assignment or presentation prep below.")
+
+    mv = int(state.get(KEY_MANUAL_TASK_ADDER_VERSION, 0))
+    mt1, mt2, mt3, mt4, mt5 = st.columns([2.0, 0.75, 0.75, 1.15, 1.0])
+    new_title = mt1.text_input(
+        "Add Task",
+        placeholder="e.g., Presentation Prep",
+        key=f"ub_mf_nt_title_{mv}",
+    )
+    new_hrs = int(
+        mt2.number_input("Hours", min_value=0, max_value=100, value=2, step=1, key=f"ub_mf_nt_hrs_{mv}")
+    )
+    new_mins = int(
+        mt3.number_input("Mins", min_value=0, max_value=59, value=0, step=15, key=f"ub_mf_nt_mins_{mv}")
+    )
+    new_date = mt4.date_input("Deadline Date", value=tomorrow_date, key=f"ub_mf_nt_date_{mv}")
+    new_time = mt5.time_input(
+        "Deadline Time",
+        value=dt_time(16, 0),
+        step=timedelta(minutes=15),
+        key=f"ub_mf_nt_time_{mv}",
+    )
+    if st.button("+ Add Task to Manual Plan", key=f"ub_mf_add_task_{mv}"):
+        tot = new_hrs * 60 + new_mins
+        if not new_title.strip():
+            st.error("Enter a task name before adding.")
+        elif tot <= 0:
+            st.error("Task workload must be greater than 0 minutes.")
+        else:
+            used_ids = {x["id"] for x in manual_tasks}
+            tid = make_stable_slug("manual_task", new_title, used_ids)
+            dl_comb = datetime.combine(
+                new_date if isinstance(new_date, date) else tomorrow_date,
+                new_time,
+                tzinfo=PKT_TZ,
+            )
+            manual_tasks.append(
+                {
+                    "id": tid,
+                    "title": new_title.strip(),
+                    "remaining_minutes": tot,
+                    "deadline_iso": dl_comb.isoformat(),
+                    "priority": 1,
+                }
+            )
+            state[KEY_MANUAL_FALLBACK_TASKS] = manual_tasks
+            state[KEY_MANUAL_TASK_ADDER_VERSION] = mv + 1
+            st.rerun()
+
+    with st.expander("Optional: Proposed Activity Cost & Duration", expanded=False):
+        oa1, oa2, oa3 = st.columns([2.0, 1.0, 1.0])
+        act_title = oa1.text_input(
+            "Activity Name (optional)",
+            placeholder="e.g., Dinner with friends",
+            key="ub_mf_act_title",
+        )
+        act_cost = int(
+            oa2.number_input("Cost (PKR)", min_value=0, value=0, step=100, key="ub_mf_act_cost")
+        )
+        act_dur = int(
+            oa3.number_input("Duration (min)", min_value=0, value=0, step=15, key="ub_mf_act_dur")
+        )
+
+    if st.button(
+        "Calculate Locally (0 AI calls)",
+        type="primary",
+        key="ub_mf_calculate_btn",
+        use_container_width=True,
+    ):
+        final_tasks = list(manual_tasks)
+        if new_title.strip():
+            tot = new_hrs * 60 + new_mins
+            if tot <= 0:
+                st.error("Pending task workload must be greater than 0 minutes.")
+                return
+            used_ids = {x["id"] for x in final_tasks}
+            tid = make_stable_slug("manual_task", new_title, used_ids)
+            dl_comb = datetime.combine(
+                new_date if isinstance(new_date, date) else tomorrow_date,
+                new_time,
+                tzinfo=PKT_TZ,
+            )
+            final_tasks.append(
+                {
+                    "id": tid,
+                    "title": new_title.strip(),
+                    "remaining_minutes": tot,
+                    "deadline_iso": dl_comb.isoformat(),
+                    "priority": 1,
+                }
+            )
+
+        task_models = [
+            AcademicTask(
+                id=t["id"],
+                title=t["title"],
+                total_duration_minutes=int(t["remaining_minutes"]),
+                completed_minutes=0,
+                deadline=datetime.fromisoformat(t["deadline_iso"]),
+                mandatory=True,
+                splittable=True,
+                min_chunk_minutes=min(30, int(t["remaining_minutes"])),
+                priority=int(t.get("priority", 1)),
+            )
+            for t in final_tasks
+        ]
+        commitments = (
+            list(active_personal.fixed_commitments) if active_personal is not None else []
+        )
+
+        manual_res = run_manual_fallback_plan(
+            profile=active_profile,
+            current_balance_pkr=bal_val,
+            essential_daily_expense_pkr=daily_val,
+            days_until_allowance=days_val,
+            reserved_upcoming_payments_pkr=res_val,
+            unexpected_loss_pkr=loss_val,
+            unexpected_time_lost_minutes=time_lost_val,
+            tasks=task_models,
+            fixed_commitments=commitments,
+            proposed_activity_title=act_title,
+            proposed_activity_cost_pkr=act_cost,
+            proposed_activity_duration_minutes=act_dur,
+            reference_time=now_pkt,
+            prior_result=result,
+        )
+        state["ub_agent_result"] = manual_res
+        state[KEY_BASE_AGENT_RESULT] = manual_res
+        state[KEY_INITIAL_AGENT_RESULT] = manual_res
+        state[KEY_RECOVERY_ACTIVE] = False
+        state[KEY_RECOVERY_LOST_MIN] = 0
+        state[KEY_RECOVERY_EXTRA_PKR] = 0
+        state[KEY_LOCAL_RECALC_BANNER] = (
+            "Calculated locally via Manual Planning Fallback — 0 AI requests."
+        )
+        sync_schedule_selection_to_recommended(state, manual_res)
+        state[KEY_ASSUMPTION_FORM_VERSION] = (
+            int(state.get(KEY_ASSUMPTION_FORM_VERSION, 0)) + 1
+        )
+        st.rerun()
+
+
+# ---------------------------------------------------------------------------
 # Master Dashboard Renderer
 # ---------------------------------------------------------------------------
 
@@ -1438,38 +1913,63 @@ def render_adaptive_recovery_section(state: MutableMapping[str, Any]) -> None:
 def render_decision_dashboard(
     result: AgentDecisionResult,
     state: MutableMapping[str, Any],
+    *,
+    selected_profile: Optional[StudentProfile] = None,
+    personal_profile: Optional[PersonalProfileData] = None,
 ) -> None:
-    """Render the complete executive results dashboard (Sections A-C, Tabs, Recovery)."""
+    """Render the complete executive results dashboard or actionable failure fallback."""
     import streamlit as st
 
-    # Section A — Recommended Decision
+    outcome = classify_agent_outcome(result)
+
+    # Section A — Recommended Decision / Honest Status Card
     render_recommended_decision(result)
 
-    # Section B — Key Metrics (4 KPI cards)
-    render_key_metrics(result)
+    # AI Extraction Failure (504/429/timeout/malformed): skip empty KPI cards and show Manual Fallback
+    if outcome in (
+        ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE,
+        ResultOutcomeCategory.INVALID_AI_RESPONSE,
+    ):
+        tab_manual, tab_audit = st.tabs(
+            ["Manual Planning (0 AI calls)", "Verification Audit"]
+        )
+        with tab_manual:
+            render_manual_fallback_panel(
+                result,
+                state,
+                selected_profile=selected_profile,
+                personal_profile=personal_profile,
+            )
+        with tab_audit:
+            render_audit_tab(result)
+        return
 
-    # Section C — Compare Your Options (3 cards side by side)
-    render_option_comparison(result)
-
-    # Interactive Tabs
-    if result.status == AgentStatus.NEEDS_INPUT:
+    # Needs Input (no complete calculation yet): skip empty KPI cards
+    if outcome == ResultOutcomeCategory.MISSING_REQUIRED_INFO:
         tab_assumptions, tab_audit = st.tabs(["Edit Assumptions", "Verification Audit"])
         with tab_assumptions:
             render_assumptions_tab(result, state)
         with tab_audit:
             render_audit_tab(result)
-    else:
-        tab_schedule, tab_finance, tab_assumptions, tab_audit = st.tabs(
-            ["My Schedule", "Financial Outlook", "Edit Assumptions", "Verification Audit"]
-        )
-        with tab_schedule:
-            render_schedule_tab(result, state)
-        with tab_finance:
-            render_financial_tab(result)
-        with tab_assumptions:
-            render_assumptions_tab(result, state)
-        with tab_audit:
-            render_audit_tab(result)
+        return
 
-        # Adaptive Recovery ("Plans changed?")
-        render_adaptive_recovery_section(state)
+    # Section B — Key Metrics (4 KPI cards; only when calculation actually occurred)
+    render_key_metrics(result)
+
+    # Section C — Compare Your Options
+    render_option_comparison(result)
+
+    tab_schedule, tab_finance, tab_assumptions, tab_audit = st.tabs(
+        ["My Schedule", "Financial Outlook", "Edit Assumptions", "Verification Audit"]
+    )
+    with tab_schedule:
+        render_schedule_tab(result, state)
+    with tab_finance:
+        render_financial_tab(result)
+    with tab_assumptions:
+        render_assumptions_tab(result, state)
+    with tab_audit:
+        render_audit_tab(result)
+
+    # Adaptive Recovery ("Plans changed?")
+    render_adaptive_recovery_section(state)

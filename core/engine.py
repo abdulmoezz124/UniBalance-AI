@@ -273,6 +273,29 @@ def _free_minutes_before(free_intervals: list[Interval], cutoff: datetime) -> in
     return total
 
 
+def _free_minutes_between(
+    free_intervals: list[Interval],
+    window_start: datetime,
+    window_end: datetime,
+) -> int:
+    """Count schedulable free minutes strictly inside [window_start, window_end].
+
+    Used for deadline slack so skipped pre-completion slivers (e.g., a 29-minute
+    gap below min_chunk_minutes before a task starts) never inflate the post-
+    completion buffer between `completion_time` and `deadline`.
+    """
+    if window_end <= window_start:
+        return 0
+    total = 0
+    for start, end in free_intervals:
+        if start >= window_end:
+            break
+        if end <= window_start:
+            continue
+        total += _minutes_between(max(start, window_start), min(end, window_end))
+    return total
+
+
 def _classify_deadline_risk(
     task_outcomes: list[TaskScheduleOutcome],
     has_blocking_conflict: bool,
@@ -549,7 +572,11 @@ def schedule_tasks(
             "slack_at_placement": (
                 -unfinished
                 if unfinished > 0
-                else _free_minutes_before(free_intervals, task.deadline)
+                else (
+                    _free_minutes_between(free_intervals, last_end, task.deadline)
+                    if last_end is not None
+                    else _free_minutes_before(free_intervals, task.deadline)
+                )
             ),
         }
 

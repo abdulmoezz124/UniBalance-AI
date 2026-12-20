@@ -275,6 +275,47 @@ h1, h2, h3, h4 {
     color: #475569;
 }
 
+/* Scoped input widget polish: prevent Streamlit keyboard hints from overlapping entered values */
+[data-testid="stTextArea"] textarea {
+    padding-bottom: 1.4rem !important;
+    line-height: 1.48 !important;
+}
+[data-testid="stTextArea"] > div:has(> [data-testid="InputInstructions"]) {
+    height: auto !important;
+    position: static !important;
+}
+[data-testid="stTextArea"] [data-testid="InputInstructions"] {
+    position: static !important;
+    display: block;
+    text-align: right;
+    margin-top: 0.25rem;
+    padding: 0 0.15rem;
+    font-size: 0.74rem;
+    color: #64748B;
+    background: transparent !important;
+    pointer-events: none;
+}
+/* Single-line text & number inputs: visually hide redundant "Press Enter to apply" overlay
+   while preserving Enter submission, keyboard navigation, and screen-reader accessibility */
+[data-testid="stTextInput"] [data-testid="InputInstructions"],
+[data-testid="stNumberInput"] [data-testid="InputInstructions"] {
+    position: absolute !important;
+    width: 1px !important;
+    height: 1px !important;
+    padding: 0 !important;
+    margin: -1px !important;
+    overflow: hidden !important;
+    clip: rect(0, 0, 0, 0) !important;
+    clip-path: inset(50%) !important;
+    white-space: nowrap !important;
+    border: 0 !important;
+    pointer-events: none !important;
+}
+[data-testid="stTextInput"] input,
+[data-testid="stNumberInput"] input {
+    padding-right: 0.65rem !important;
+}
+
 /* Tab panel top breathing room */
 [data-testid="stTabs"] [role="tabpanel"] {
     padding-top: 0.7rem;
@@ -468,6 +509,16 @@ h1, h2, h3, h4 {
     border: 1px solid #FECACA;
     color: #991B1B;
     font-size: 0.82rem;
+    line-height: 1.4;
+}
+.ub-opt-caveat {
+    margin-top: 0.55rem;
+    padding: 0.5rem 0.65rem;
+    border-radius: 8px;
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    color: #92400E;
+    font-size: 0.81rem;
     line-height: 1.4;
 }
 .ub-opt-opp {
