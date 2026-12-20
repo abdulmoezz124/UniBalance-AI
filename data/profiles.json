@@ -1,0 +1,121 @@
+[
+  {
+    "id": "profile_lahore_hostel",
+    "name": "Bilal Ahmed",
+    "city": "Lahore",
+    "student_type": "hostel_student",
+    "university_year": "BSCS 3rd Year",
+    "bio": "Hostel resident in Lahore managing a tight monthly allowance, mess meals, and core CS coursework.",
+    "monthly_allowance_pkr": 18000,
+    "default_daily_essential_pkr": 500,
+    "min_sleep_minutes": 420,
+    "min_study_block_minutes": 30,
+    "protected_windows": [
+      {
+        "id": "sleep_hostel",
+        "label": "Night Sleep",
+        "category": "sleep",
+        "start_minute_of_day": 1410,
+        "duration_minutes": 420
+      },
+      {
+        "id": "breakfast_hostel",
+        "label": "Hostel Breakfast",
+        "category": "meal",
+        "start_minute_of_day": 450,
+        "duration_minutes": 30
+      },
+      {
+        "id": "lunch_hostel",
+        "label": "Campus Lunch",
+        "category": "meal",
+        "start_minute_of_day": 780,
+        "duration_minutes": 45
+      },
+      {
+        "id": "break_hostel_evening",
+        "label": "Evening Decompression Break",
+        "category": "break",
+        "start_minute_of_day": 1050,
+        "duration_minutes": 30
+      }
+    ]
+  },
+  {
+    "id": "profile_day_scholar",
+    "name": "Ayesha Tariq",
+    "city": "Islamabad",
+    "student_type": "day_scholar",
+    "university_year": "BBA 2nd Year",
+    "bio": "Day scholar commuting daily between Rawalpindi and Islamabad with structured family and transport commitments.",
+    "monthly_allowance_pkr": 15000,
+    "default_daily_essential_pkr": 600,
+    "min_sleep_minutes": 420,
+    "min_study_block_minutes": 30,
+    "protected_windows": [
+      {
+        "id": "sleep_dayscholar",
+        "label": "Night Sleep",
+        "category": "sleep",
+        "start_minute_of_day": 1380,
+        "duration_minutes": 420
+      },
+      {
+        "id": "breakfast_dayscholar",
+        "label": "Morning Breakfast",
+        "category": "meal",
+        "start_minute_of_day": 390,
+        "duration_minutes": 30
+      },
+      {
+        "id": "lunch_dayscholar",
+        "label": "Campus Lunch",
+        "category": "meal",
+        "start_minute_of_day": 780,
+        "duration_minutes": 45
+      },
+      {
+        "id": "dinner_dayscholar",
+        "label": "Family Dinner",
+        "category": "meal",
+        "start_minute_of_day": 1200,
+        "duration_minutes": 30
+      }
+    ]
+  },
+  {
+    "id": "profile_freelancer",
+    "name": "Hamza Raza",
+    "city": "Karachi",
+    "student_type": "freelancer_student",
+    "university_year": "BSSE 4th Year",
+    "bio": "Final-year software engineering student balancing FYP milestones with part-time freelance web development.",
+    "monthly_allowance_pkr": 25000,
+    "default_daily_essential_pkr": 700,
+    "min_sleep_minutes": 420,
+    "min_study_block_minutes": 30,
+    "protected_windows": [
+      {
+        "id": "sleep_freelancer",
+        "label": "Night Sleep",
+        "category": "sleep",
+        "start_minute_of_day": 0,
+        "duration_minutes": 420
+      },
+      {
+        "id": "lunch_freelancer",
+        "label": "Lunch Break",
+        "category": "meal",
+        "start_minute_of_day": 810,
+        "duration_minutes": 45
+      },
+      {
+        "id": "dinner_freelancer",
+        "label": "Dinner Break",
+        "category": "meal",
+        "start_minute_of_day": 1230,
+        "duration_minutes": 30
+      }
+    ]
+  }
+]

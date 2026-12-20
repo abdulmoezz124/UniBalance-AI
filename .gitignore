@@ -1,0 +1,62 @@
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+*credentials*.json
+*secret*
+
+# Python caches and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Model files and caches
+*.bin
+*.pt
+*.pth
+*.onnx
+*.safetensors
+models/
+.cache/
+huggingface/
+
+# Temporary audio
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.webm
+*.flac
+tmp/
+temp/
+
+# Test and tool caches
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# Logs and generated artifacts
+*.log
+logs/
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

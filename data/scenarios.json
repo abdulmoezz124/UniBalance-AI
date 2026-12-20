@@ -1,0 +1,525 @@
+[
+  {
+    "id": "scenario_a_dinner_vs_deadlines",
+    "title": "Scenario A — Dinner vs Deadlines",
+    "description": "A Lahore hostel student has Rs. 3,000 for 5 days before allowance (Rs. 500/day essentials), two pending academic deadlines, and a dinner invitation costing Rs. 800.",
+    "profile_id": "profile_lahore_hostel",
+    "reference_time_spec": {
+      "day_offset": 0,
+      "hour": 16,
+      "minute": 0
+    },
+    "financial_state": {
+      "current_balance_pkr": 3000,
+      "days_until_allowance": 5,
+      "essential_daily_expense_pkr": 500,
+      "reserved_upcoming_payments_pkr": 0,
+      "safety_buffer_pkr": 0
+    },
+    "fixed_commitments": [
+      {
+        "id": "comm_project_sync",
+        "title": "Evening Lab Group Sync",
+        "category": "class",
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 16,
+          "minute": 30
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 17,
+          "minute": 30
+        },
+        "is_protected": true
+      },
+      {
+        "id": "comm_algo_lecture",
+        "title": "Algorithms Morning Lecture",
+        "category": "class",
+        "start_spec": {
+          "day_offset": 1,
+          "hour": 8,
+          "minute": 30
+        },
+        "end_spec": {
+          "day_offset": 1,
+          "hour": 10,
+          "minute": 0
+        },
+        "is_protected": true
+      }
+    ],
+    "tasks": [
+      {
+        "id": "task_os_lab",
+        "title": "Operating Systems Lab Report",
+        "course": "CS-301",
+        "total_duration_minutes": 180,
+        "completed_minutes": 0,
+        "deadline_spec": {
+          "day_offset": 0,
+          "hour": 23,
+          "minute": 0
+        },
+        "mandatory": true,
+        "splittable": true,
+        "min_chunk_minutes": 30,
+        "priority": 1
+      },
+      {
+        "id": "task_db_quiz",
+        "title": "Database Systems Quiz Prep",
+        "course": "CS-304",
+        "total_duration_minutes": 150,
+        "completed_minutes": 0,
+        "deadline_spec": {
+          "day_offset": 1,
+          "hour": 11,
+          "minute": 0
+        },
+        "mandatory": true,
+        "splittable": true,
+        "min_chunk_minutes": 30,
+        "priority": 2
+      }
+    ],
+    "options": [
+      {
+        "id": "opt_full_dinner",
+        "title": "Full Dinner Outing with Friends",
+        "description": "Three-hour restaurant outing in Gulberg costing Rs. 800.",
+        "cost_pkr": 800,
+        "duration_minutes": 180,
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 19,
+          "minute": 0
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 22,
+          "minute": 0
+        },
+        "is_postponement": false,
+        "source": "user"
+      },
+      {
+        "id": "opt_short_dinner",
+        "title": "Shorter Cheaper Hostel-Side Dinner",
+        "description": "One-hour nearby dhaba dinner with friends costing Rs. 400.",
+        "cost_pkr": 400,
+        "duration_minutes": 60,
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 19,
+          "minute": 0
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 20,
+          "minute": 0
+        },
+        "is_postponement": false,
+        "source": "user"
+      },
+      {
+        "id": "opt_postpone_dinner",
+        "title": "Postpone Dinner Until After Allowance",
+        "description": "Eat regular mess food tonight and reschedule outing after allowance arrives.",
+        "cost_pkr": 0,
+        "duration_minutes": 0,
+        "start_spec": null,
+        "end_spec": null,
+        "is_postponement": true,
+        "source": "user"
+      }
+    ],
+    "assumptions": [
+      {
+        "id": "asm_a_balance",
+        "key": "financial.current_balance_pkr",
+        "label": "Current Cash/Bank Balance",
+        "value": 3000,
+        "unit": "PKR",
+        "source": "user",
+        "justification": "Student reported Rs. 3,000 currently available.",
+        "editable": true
+      },
+      {
+        "id": "asm_a_days",
+        "key": "financial.days_until_allowance",
+        "label": "Days Until Next Allowance",
+        "value": 5,
+        "unit": "days",
+        "source": "user",
+        "justification": "Next monthly allowance arrives in 5 days.",
+        "editable": true
+      },
+      {
+        "id": "asm_a_daily",
+        "key": "financial.essential_daily_expense_pkr",
+        "label": "Essential Daily Living Expense",
+        "value": 500,
+        "unit": "PKR",
+        "source": "profile",
+        "justification": "Baseline hostel mess, tea, and local campus commute cost.",
+        "editable": true
+      },
+      {
+        "id": "asm_a_dinner_cost",
+        "key": "option.opt_full_dinner.cost_pkr",
+        "label": "Full Dinner Estimated Cost",
+        "value": 800,
+        "unit": "PKR",
+        "source": "user",
+        "justification": "Expected split bill plus rickshaw fare for restaurant dinner.",
+        "editable": true
+      }
+    ]
+  },
+  {
+    "id": "scenario_b_lost_three_hours",
+    "title": "Scenario B — Lost Three Hours",
+    "description": "A commuting day scholar loses three hours unexpectedly (14:00 to 17:00) due to transport disruption, with an evening case submission and a next-morning statistics deadline approaching.",
+    "profile_id": "profile_day_scholar",
+    "reference_time_spec": {
+      "day_offset": 0,
+      "hour": 17,
+      "minute": 0
+    },
+    "financial_state": {
+      "current_balance_pkr": 4500,
+      "days_until_allowance": 6,
+      "essential_daily_expense_pkr": 600,
+      "reserved_upcoming_payments_pkr": 500,
+      "safety_buffer_pkr": 0
+    },
+    "fixed_commitments": [
+      {
+        "id": "comm_family_chores",
+        "title": "Evening Family Responsibility",
+        "category": "family",
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 19,
+          "minute": 30
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 20,
+          "minute": 0
+        },
+        "is_protected": true
+      },
+      {
+        "id": "comm_morning_bus",
+        "title": "Morning Metro & Bus Commute",
+        "category": "commute",
+        "start_spec": {
+          "day_offset": 1,
+          "hour": 7,
+          "minute": 30
+        },
+        "end_spec": {
+          "day_offset": 1,
+          "hour": 8,
+          "minute": 30
+        },
+        "is_protected": true
+      },
+      {
+        "id": "comm_finance_class",
+        "title": "Corporate Finance Lecture",
+        "category": "class",
+        "start_spec": {
+          "day_offset": 1,
+          "hour": 8,
+          "minute": 30
+        },
+        "end_spec": {
+          "day_offset": 1,
+          "hour": 10,
+          "minute": 0
+        },
+        "is_protected": true
+      }
+    ],
+    "tasks": [
+      {
+        "id": "task_marketing_case",
+        "title": "Marketing Strategy Case Submission",
+        "course": "MKT-202",
+        "total_duration_minutes": 210,
+        "completed_minutes": 30,
+        "deadline_spec": {
+          "day_offset": 0,
+          "hour": 23,
+          "minute": 0
+        },
+        "mandatory": true,
+        "splittable": true,
+        "min_chunk_minutes": 30,
+        "priority": 1
+      },
+      {
+        "id": "task_stats_pset",
+        "title": "Business Statistics Problem Set",
+        "course": "STA-205",
+        "total_duration_minutes": 120,
+        "completed_minutes": 0,
+        "deadline_spec": {
+          "day_offset": 1,
+          "hour": 10,
+          "minute": 0
+        },
+        "mandatory": true,
+        "splittable": true,
+        "min_chunk_minutes": 30,
+        "priority": 2
+      }
+    ],
+    "options": [
+      {
+        "id": "opt_society_meetup",
+        "title": "Attend 90-Minute Society Meetup",
+        "description": "Attend planned student society coffee meetup despite losing 3 hours earlier.",
+        "cost_pkr": 300,
+        "duration_minutes": 90,
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 17,
+          "minute": 30
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 19,
+          "minute": 0
+        },
+        "is_postponement": false,
+        "source": "user"
+      },
+      {
+        "id": "opt_brief_checkin",
+        "title": "Join 30-Minute Online Check-In",
+        "description": "Send updates via a brief online call to save commute and recovery time.",
+        "cost_pkr": 0,
+        "duration_minutes": 30,
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 17,
+          "minute": 30
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 18,
+          "minute": 0
+        },
+        "is_postponement": false,
+        "source": "user"
+      },
+      {
+        "id": "opt_recovery_focus",
+        "title": "Skip Meetup & Focus on Deadline Recovery",
+        "description": "Postpone optional meetup and dedicate remaining evening blocks to both deadlines.",
+        "cost_pkr": 0,
+        "duration_minutes": 0,
+        "start_spec": null,
+        "end_spec": null,
+        "is_postponement": true,
+        "source": "user"
+      }
+    ],
+    "assumptions": [
+      {
+        "id": "asm_b_lost_time",
+        "key": "task.task_marketing_case.remaining_minutes",
+        "label": "Remaining Marketing Case Effort",
+        "value": 180,
+        "unit": "minutes",
+        "source": "user",
+        "justification": "30 minutes completed earlier; 180 minutes remain after losing 3 hours.",
+        "editable": true
+      },
+      {
+        "id": "asm_b_daily",
+        "key": "financial.essential_daily_expense_pkr",
+        "label": "Daily Commute & Lunch Expense",
+        "value": 600,
+        "unit": "PKR",
+        "source": "profile",
+        "justification": "Day scholar transport plus campus meal average.",
+        "editable": true
+      }
+    ]
+  },
+  {
+    "id": "scenario_c_purchase_vs_survival",
+    "title": "Scenario C — Purchase vs Financial Survival",
+    "description": "A Karachi student balancing FYP and freelance work wants to buy noise-cancelling headphones while covering 10 days of living expenses and Rs. 2,500 in reserved upcoming dues.",
+    "profile_id": "profile_freelancer",
+    "reference_time_spec": {
+      "day_offset": 0,
+      "hour": 17,
+      "minute": 0
+    },
+    "financial_state": {
+      "current_balance_pkr": 12000,
+      "days_until_allowance": 10,
+      "essential_daily_expense_pkr": 700,
+      "reserved_upcoming_payments_pkr": 2500,
+      "safety_buffer_pkr": 0
+    },
+    "fixed_commitments": [
+      {
+        "id": "comm_client_sprint",
+        "title": "Freelance Client Sprint Call",
+        "category": "freelance",
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 18,
+          "minute": 0
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 19,
+          "minute": 0
+        },
+        "is_protected": true
+      },
+      {
+        "id": "comm_fyp_supervisor",
+        "title": "FYP Supervisor Review",
+        "category": "class",
+        "start_spec": {
+          "day_offset": 1,
+          "hour": 10,
+          "minute": 0
+        },
+        "end_spec": {
+          "day_offset": 1,
+          "hour": 11,
+          "minute": 30
+        },
+        "is_protected": true
+      }
+    ],
+    "tasks": [
+      {
+        "id": "task_fyp_report",
+        "title": "FYP Sprint Progress Report",
+        "course": "SE-499",
+        "total_duration_minutes": 120,
+        "completed_minutes": 0,
+        "deadline_spec": {
+          "day_offset": 1,
+          "hour": 18,
+          "minute": 0
+        },
+        "mandatory": true,
+        "splittable": true,
+        "min_chunk_minutes": 30,
+        "priority": 1
+      },
+      {
+        "id": "task_client_bugfix",
+        "title": "Freelance API Bugfix Delivery",
+        "course": "Freelance",
+        "total_duration_minutes": 90,
+        "completed_minutes": 0,
+        "deadline_spec": {
+          "day_offset": 1,
+          "hour": 20,
+          "minute": 0
+        },
+        "mandatory": true,
+        "splittable": true,
+        "min_chunk_minutes": 30,
+        "priority": 2
+      }
+    ],
+    "options": [
+      {
+        "id": "opt_premium_headphones",
+        "title": "Buy Noise-Cancelling Headphones Now",
+        "description": "Purchase wireless ANC headphones at Saddar electronics market for Rs. 5,500.",
+        "cost_pkr": 5500,
+        "duration_minutes": 90,
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 19,
+          "minute": 0
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 20,
+          "minute": 30
+        },
+        "is_postponement": false,
+        "source": "user"
+      },
+      {
+        "id": "opt_budget_earphones",
+        "title": "Buy Budget Wired Earphones",
+        "description": "Pick up reliable wired earphones with mic nearby for Rs. 1,800.",
+        "cost_pkr": 1800,
+        "duration_minutes": 45,
+        "start_spec": {
+          "day_offset": 0,
+          "hour": 19,
+          "minute": 0
+        },
+        "end_spec": {
+          "day_offset": 0,
+          "hour": 19,
+          "minute": 45
+        },
+        "is_postponement": false,
+        "source": "user"
+      },
+      {
+        "id": "opt_postpone_purchase",
+        "title": "Postpone Purchase Until Next Payout",
+        "description": "Use existing earphones until the next freelance invoice and allowance clear.",
+        "cost_pkr": 0,
+        "duration_minutes": 0,
+        "start_spec": null,
+        "end_spec": null,
+        "is_postponement": true,
+        "source": "user"
+      }
+    ],
+    "assumptions": [
+      {
+        "id": "asm_c_balance",
+        "key": "financial.current_balance_pkr",
+        "label": "Current Available Balance",
+        "value": 12000,
+        "unit": "PKR",
+        "source": "user",
+        "justification": "Current wallet and bank balance before next allowance/payout.",
+        "editable": true
+      },
+      {
+        "id": "asm_c_reserved",
+        "key": "financial.reserved_upcoming_payments_pkr",
+        "label": "Reserved Upcoming Payments",
+        "value": 2500,
+        "unit": "PKR",
+        "source": "user",
+        "justification": "Internet bill and university lab/exam fee due within 10 days.",
+        "editable": true
+      },
+      {
+        "id": "asm_c_headphones",
+        "key": "option.opt_premium_headphones.cost_pkr",
+        "label": "ANC Headphones Price",
+        "value": 5500,
+        "unit": "PKR",
+        "source": "user",
+        "justification": "Quoted retail price for entry-level ANC headphones.",
+        "editable": true
+      }
+    ]
+  }
+]
