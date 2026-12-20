@@ -51,6 +51,17 @@ from ui.profile_manager import (
     KEY_PROFILE_FEEDBACK,
     get_available_profiles,
     get_custom_profile,
+    open_profile_editor,
+)
+from ui.guided_demo_ui import (
+    KEY_GUIDED_DEMO_ACTIVE,
+    activate_guided_demo,
+    init_guided_demo_state,
+    render_guided_demo_view,
+)
+from ui.onboarding_tour import (
+    init_onboarding_state,
+    render_home_welcome_and_tour,
 )
 from ui.styles import (
     escape_text,
@@ -322,6 +333,8 @@ def main() -> None:
     init_daily_planner_state(st.session_state)
     init_behavior_ui_state(st.session_state)
     init_voice_command_state(st.session_state)
+    init_onboarding_state(st.session_state)
+    init_guided_demo_state(st.session_state)
 
     # Mount invisible localStorage bridge BEFORE profile selector so restoration & save confirmations apply immediately
     mount_browser_storage_bridge(
@@ -336,8 +349,9 @@ def main() -> None:
     active_demo_id = st.session_state.get(KEY_ACTIVE_DEMO_ID)
     hostel_demo_active = bool(st.session_state.get(KEY_HOSTEL_DEMO_ACTIVE, False))
     behavior_demo_active = bool(st.session_state.get(KEY_BEHAVIOR_DEMO_ACTIVE, False))
+    guided_demo_active = bool(st.session_state.get(KEY_GUIDED_DEMO_ACTIVE, False))
 
-    # Compact brand header with truthful contextual mode badge
+    # Compact brand header with official wordmark logo and truthful contextual mode badge
     header_badge = None
     active_outcome = (
         classify_agent_outcome(active_result) if active_result is not None else None
@@ -346,6 +360,8 @@ def main() -> None:
         header_badge = ("Behavior Learning Demo", "blue")
     elif hostel_demo_active and active_result is None:
         header_badge = ("Hostel Simulation · 4 PM", "amber")
+    elif guided_demo_active and active_result is None:
+        header_badge = ("Sample Demo · Simulated", "blue")
     elif active_result is not None:
         if active_outcome == ResultOutcomeCategory.AI_SERVICE_UNAVAILABLE:
             header_badge = ("AI Unavailable", "amber")
@@ -368,7 +384,48 @@ def main() -> None:
             header_badge = ("AI + Verified", "green")
         else:
             header_badge = ("Analysis Pending", "amber")
-    render_brand_header(mode_badge=header_badge)
+    is_new_visitor_home = (
+        active_result is None
+        and not hostel_demo_active
+        and not behavior_demo_active
+        and not guided_demo_active
+        and get_custom_profile(st.session_state) is None
+    )
+    _hdr_custom = get_custom_profile(st.session_state)
+    _hdr_student_label: str | None = None
+    _hdr_status_badge: tuple[str, str] | None = None
+    if _hdr_custom is not None and not guided_demo_active and not hostel_demo_active and not behavior_demo_active:
+        from services.browser_storage import get_storage_status_badge
+
+        _hdr_student_label = _hdr_custom.profile.name
+        _hdr_status_badge = get_storage_status_badge(st.session_state)
+    elif not guided_demo_active and not hostel_demo_active and not behavior_demo_active:
+        _hdr_status_badge = ("Demo", "blue")
+
+    render_brand_header(
+        mode_badge=header_badge,
+        prominent=is_new_visitor_home,
+        student_label=_hdr_student_label,
+        status_badge=_hdr_status_badge,
+    )
+
+    if guided_demo_active and active_result is None and not hostel_demo_active and not behavior_demo_active:
+        def _launch_hostel_from_guided() -> None:
+            # Keep KEY_GUIDED_DEMO_ACTIVE + KEY_TOUR_ACTIVE + KEY_TOUR_STEP intact so Back resumes!
+            activate_hostel_evening_demo(st.session_state)
+
+        def _launch_behavior_from_guided() -> None:
+            activate_behavior_learning_demo(st.session_state)
+
+        render_guided_demo_view(
+            st.session_state,
+            on_launch_hostel_demo=_launch_hostel_from_guided,
+            on_launch_behavior_demo=_launch_behavior_from_guided,
+            render_original_scenarios_fn=lambda: _render_demo_cards(
+                demo_scenarios, compact=True, stacked=False
+            ),
+        )
+        return
 
     all_profiles = get_available_profiles(st.session_state, profiles)
     profiles_by_id = {p.id: p for p in all_profiles}
@@ -398,6 +455,20 @@ def main() -> None:
             get_custom_profile(st.session_state)
             if selected_profile.id == CUSTOM_PROFILE_ID
             else None
+        )
+        render_home_welcome_and_tour(
+            st.session_state,
+            has_custom_profile=active_personal is not None,
+            on_explore_demo=lambda: activate_guided_demo(
+                st.session_state, start_with_tour=False, section="overview"
+            ),
+            on_start_guided_tour=lambda: activate_guided_demo(
+                st.session_state, start_with_tour=True, section="overview"
+            ),
+            on_open_create_profile=lambda: open_profile_editor(st.session_state, "create"),
+            on_open_restore_backup=lambda: open_profile_editor(st.session_state, "load"),
+            on_launch_hostel_demo=lambda: activate_hostel_evening_demo(st.session_state),
+            on_launch_behavior_demo=_on_select_behavior_demo,
         )
         if active_personal is not None:
             def _trigger_custom_analysis() -> None:

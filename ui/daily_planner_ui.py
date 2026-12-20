@@ -227,23 +227,43 @@ def render_daily_kpis(plan: DailyPlanResult, *, columns: int = 4) -> None:
     """Render 4 concise daily KPI cards (4-across full width or 2x2 inside split hero)."""
     import streamlit as st
 
+    fits_all_tonight = (
+        plan.pending_workload_minutes > 0
+        and plan.scheduled_before_bedtime_minutes >= plan.pending_workload_minutes
+        and plan.total_unfinished_minutes == 0
+    )
     prod_tone = (
         "red"
         if plan.total_unfinished_minutes > 0
-        else ("amber" if plan.remaining_buffer_minutes < 45 and plan.pending_workload_minutes > 0 else "green")
+        else (
+            "amber"
+            if fits_all_tonight and plan.remaining_buffer_minutes < 45
+            else "green"
+        )
     )
-    prod_sub = (
-        f"Before {_format_pkt_clock(plan.bedtime_target)} ({format_minutes(plan.remaining_buffer_minutes)} buffer)"
-        if plan.total_unfinished_minutes == 0
-        else f"Short by {format_minutes(plan.total_unfinished_minutes)} (sleep protected)"
-    )
+    if plan.total_unfinished_minutes > 0:
+        prod_sub = f"Short by {format_minutes(plan.total_unfinished_minutes)} (sleep protected)"
+    elif plan.pending_workload_minutes > 0 and not fits_all_tonight:
+        prod_sub = (
+            f"{format_minutes(plan.scheduled_before_bedtime_minutes)} scheduled tonight · "
+            f"before {_format_pkt_clock(plan.bedtime_target)}"
+        )
+    else:
+        prod_sub = (
+            f"Before {_format_pkt_clock(plan.bedtime_target)} "
+            f"({format_minutes(plan.remaining_buffer_minutes)} buffer)"
+        )
 
     work_tone = "red" if plan.total_unfinished_minutes > 0 else "neutral"
-    work_sub = (
-        f"{len(plan.task_outcomes)} active task(s)"
-        if plan.task_outcomes
-        else "No pending deadlines"
-    )
+    if not plan.task_outcomes:
+        work_sub = "No pending deadlines"
+    elif fits_all_tonight:
+        work_sub = f"{len(plan.task_outcomes)} active task(s) · fits tonight"
+    else:
+        work_sub = (
+            f"{len(plan.task_outcomes)} active task(s) across upcoming dates · "
+            f"{format_minutes(plan.scheduled_before_bedtime_minutes)} tonight"
+        )
 
     infeasible_n = plan.infeasible_or_overdue_count
     tight_n = plan.tight_margin_count
@@ -739,6 +759,7 @@ def render_personalized_today_dashboard(
     import streamlit as st
 
     init_daily_planner_state(state)
+    init_behavior_ui_state(state)
     now_pkt = datetime.now(PKT_TZ).replace(second=0, microsecond=0)
 
     baseline_plan = build_daily_plan(personal, reference_time=now_pkt)
@@ -757,70 +778,67 @@ def render_personalized_today_dashboard(
     else:
         active_plan = baseline_plan
 
-    # 1. Personalized greeting & PKT date/time
-    render_daily_greeting_bar(active_plan)
+    # Top-level primary 5-section navigation
+    t_today, t_plan, t_money, t_insights, t_explore = st.tabs(
+        ["Today", "My Plan", "Money", "Insights", "Explore"]
+    )
 
-    # 2. Above-the-fold hero: Voice/Text Input (left) + Next Action & 4 KPIs (right)
-    col_voice, col_focus = st.columns([1.22, 1.38], gap="large")
-    with col_voice:
-        analyze_clicked = render_voice_input_fn()
-        if analyze_clicked:
-            on_analyze_fn()
-        if analysis_error:
-            st.error(analysis_error)
-        render_update_preview_panel(
-            personal=personal,
-            state=state,
-            current_text=str(state.get("ub_decision_text", "")),
-            reference_time=now_pkt,
+    with t_today:
+        render_daily_greeting_bar(active_plan)
+        col_focus, col_voice = st.columns([1.3, 1.25], gap="large")
+        with col_focus:
+            render_next_action_card(active_plan)
+            render_daily_kpis(active_plan, columns=2)
+            st.caption("Need to replan? Open **My Plan**. Want to log time? Open **Insights**.")
+        with col_voice:
+            analyze_clicked = render_voice_input_fn()
+            if analyze_clicked:
+                on_analyze_fn()
+            if analysis_error:
+                st.error(analysis_error)
+            render_update_preview_panel(
+                personal=personal,
+                state=state,
+                current_text=str(state.get("ub_decision_text", "")),
+                reference_time=now_pkt,
+            )
+
+    with t_plan:
+        render_daily_replan_controls(
+            baseline_plan, active_plan, state, is_hostel_demo=False
         )
-    with col_focus:
-        render_next_action_card(active_plan)
-        render_daily_kpis(active_plan, columns=2)
+        p_timeline, p_matrix, p_dist = st.tabs(
+            ["Today's Timeline", "Priority Matrix", "Planned Time Distribution"]
+        )
+        with p_timeline:
+            render_daily_timeline(active_plan)
+        with p_matrix:
+            render_eisenhower_matrix(active_plan)
+        with p_dist:
+            render_planned_time_distribution(active_plan)
 
-    # 3. Adaptive Day Replanner & Quick Activity Recorder (compact expanders, 0 AI calls)
-    init_behavior_ui_state(state)
-    render_daily_replan_controls(
-        baseline_plan, active_plan, state, is_hostel_demo=False
-    )
-    render_quick_log_activity_panel(
-        personal=personal,
-        state=state,
-        reference_time=now_pkt,
-        expanded=False,
-    )
-
-    # 4. Compact Tabs: Timeline, Eisenhower Matrix, My Spending, Activity & Insights, Planned Distribution, Demos
-    t_timeline, t_matrix, t_spending, t_activity, t_dist, t_demos = st.tabs(
-        [
-            "Today's Timeline",
-            "Priority Matrix",
-            "My Spending",
-            "My Activity & Insights",
-            "Planned Time Distribution",
-            "Try a Scenario",
-        ]
-    )
-    with t_timeline:
-        render_daily_timeline(active_plan)
-    with t_matrix:
-        render_eisenhower_matrix(active_plan)
-    with t_spending:
+    with t_money:
         render_my_spending_tab(
             personal=personal,
             state=state,
             reference_time=now_pkt,
         )
-    with t_activity:
+
+    with t_insights:
+        render_quick_log_activity_panel(
+            personal=personal,
+            state=state,
+            reference_time=now_pkt,
+            expanded=False,
+        )
         render_activity_and_insights_panel(
             personal=personal,
             state=state,
             reference_time=now_pkt,
             is_demo=False,
         )
-    with t_dist:
-        render_planned_time_distribution(active_plan)
-    with t_demos:
+
+    with t_explore:
         render_demo_cards_fn()
 
 

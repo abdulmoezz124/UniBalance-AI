@@ -511,6 +511,10 @@ def render_profile_action_bar(
                 state[KEY_FORGET_CONFIRM_OPEN] = True
                 st.rerun()
 
+        st.caption(
+            "Browser saving remembers changes on this browser; downloaded JSON backups are snapshots."
+        )
+
         if bool(state.get(KEY_FORGET_CONFIRM_OPEN, False)):
             with st.container(border=True):
                 st.warning(
@@ -552,6 +556,7 @@ def render_profile_action_bar(
             st.success(msg)
         else:
             st.error(msg)
+        state[KEY_PROFILE_FEEDBACK] = None
 
     mode = state.get(KEY_PROFILE_EDITOR_MODE)
     if mode in ("create", "edit"):

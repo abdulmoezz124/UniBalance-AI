@@ -280,8 +280,8 @@ def test_streamlit_apptest_homepage_demo_and_back_navigation() -> None:
 
     # Initial homepage shows heading, guidance, sample student names on cards, and 3 demo buttons
     all_md = "\n".join(m.value for m in at.markdown)
-    assert "What decision are you facing?" in all_md
-    assert "Describe your decision, budget, deadlines and available time." in all_md
+    assert "What would you like to do?" in all_md
+    assert "Ask a question or log an update using voice or text." in all_md
     assert "Bilal Ahmed" in all_md
     assert "Ayesha Tariq" in all_md
     assert "Hamza Raza" in all_md

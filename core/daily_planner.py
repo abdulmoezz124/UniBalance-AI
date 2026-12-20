@@ -770,6 +770,8 @@ def _build_next_action(
     schedule_blocks: list[ScheduleBlock],
     task_outcomes: list[TaskScheduleOutcome],
     remaining_productive_minutes: int,
+    pending_workload_minutes: int,
+    scheduled_before_bedtime_minutes: int,
     remaining_buffer_minutes: int,
     total_unfinished_minutes: int,
     disruption_applied: bool,
@@ -888,14 +890,31 @@ def _build_next_action(
             tone="blue",
         )
 
+    all_finish_tonight = (
+        pending_workload_minutes > 0
+        and scheduled_before_bedtime_minutes >= pending_workload_minutes
+        and total_unfinished_minutes == 0
+    )
+
     if active_non_task is not None and upcoming_tasks:
         nxt = upcoming_tasks[0]
+        if all_finish_tonight:
+            tail = (
+                f"All {len(task_outcomes)} pending task(s) fit before bedtime "
+                f"({_format_clock_pkt(bedtime_target)}) with {_format_mins(remaining_buffer_minutes)} "
+                f"buffer remaining and protected sleep intact."
+            )
+        else:
+            tail = (
+                f"{_format_mins(scheduled_before_bedtime_minutes)} scheduled tonight. "
+                f"{_format_mins(pending_workload_minutes)} remaining across all dates. "
+                "On track for upcoming deadlines with protected sleep intact."
+            )
         return NextActionRecommendation(
             headline=f"Finish '{active_non_task.title}' until {_format_clock_pkt(active_non_task.end_time)}, then start '{nxt.title}'",
             detail=(
                 f"Honor your protected '{active_non_task.title}' block now, then begin '{nxt.title}' "
-                f"at {_format_clock_pkt(nxt.start_time)} ({_format_mins(nxt.duration_minutes)}). "
-                f"All deadlines stay on track with {_format_mins(remaining_buffer_minutes)} buffer before bedtime."
+                f"at {_format_clock_pkt(nxt.start_time)} ({_format_mins(nxt.duration_minutes)}). {tail}"
             ),
             tone="green",
         )
@@ -909,13 +928,22 @@ def _build_next_action(
             else f"Next up at {_format_clock_pkt(nxt.start_time)}: '{nxt.title}' ({_format_mins(nxt.duration_minutes)})"
         )
         prefix = "Revised plan on track: " if disruption_applied else ""
-        return NextActionRecommendation(
-            headline=headline,
-            detail=(
+        if all_finish_tonight:
+            detail_msg = (
                 f"{prefix}All {len(task_outcomes)} pending task(s) fit before bedtime "
                 f"({_format_clock_pkt(bedtime_target)}) with {_format_mins(remaining_buffer_minutes)} "
                 f"buffer remaining and protected sleep intact."
-            ),
+            )
+        else:
+            detail_msg = (
+                f"{prefix}{_format_mins(scheduled_before_bedtime_minutes)} scheduled tonight "
+                f"(out of {_format_mins(remaining_productive_minutes)} free before {_format_clock_pkt(bedtime_target)}). "
+                f"{_format_mins(pending_workload_minutes)} remaining across all dates. "
+                "On track for upcoming deadlines with protected sleep intact."
+            )
+        return NextActionRecommendation(
+            headline=headline,
+            detail=detail_msg,
             tone="green",
         )
 
@@ -1019,7 +1047,23 @@ def build_daily_plan(
         if e > s:
             scheduled_before_bed += int((e - s).total_seconds() // 60)
 
-    remaining_buffer = max(0, remaining_productive_minutes - scheduled_before_bed)
+    # Actual free margin remaining AFTER the last task placed tonight (never count early unusable fragments as bedtime buffer)
+    tonight_task_ends = [
+        min(bedtime_target, blk.end_time)
+        for blk in schedule_blocks
+        if blk.block_type == BlockType.ACADEMIC_TASK
+        and blk.end_time > ref_pkt
+        and blk.start_time < bedtime_target
+    ]
+    if tonight_task_ends:
+        last_task_end = max(tonight_task_ends)
+        if last_task_end < bedtime_target:
+            tail_open = subtract_intervals([(last_task_end, bedtime_target)], blockers_before_bed)
+            remaining_buffer = sum(int((e - s).total_seconds() // 60) for s, e in tail_open)
+        else:
+            remaining_buffer = 0
+    else:
+        remaining_buffer = remaining_productive_minutes
 
     # 3. Supporting financial forecast (secondary)
     fin_forecast = forecast_finances(
@@ -1083,6 +1127,8 @@ def build_daily_plan(
         schedule_blocks=today_blocks,
         task_outcomes=task_outcomes,
         remaining_productive_minutes=remaining_productive_minutes,
+        pending_workload_minutes=pending_workload,
+        scheduled_before_bedtime_minutes=scheduled_before_bed,
         remaining_buffer_minutes=remaining_buffer,
         total_unfinished_minutes=total_unfinished,
         disruption_applied=effective_mode != "none",

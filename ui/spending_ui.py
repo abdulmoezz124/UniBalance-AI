@@ -253,6 +253,140 @@ def _render_category_bar_chart(summary: SpendingAnalyticsSummary) -> None:
     st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
 
+def render_spending_analytics_view(
+    *,
+    personal: PersonalProfileData,
+    reference_time: Optional[datetime] = None,
+    key_prefix: str = "ub_spending",
+    default_period: SpendingPeriod = SpendingPeriod.TODAY,
+) -> None:
+    """Render read-only PKT spending analytics (period filter, balance, KPIs, chart, list)."""
+    import streamlit as st
+
+    now_pkt = (
+        reference_time.astimezone(PKT_TZ).replace(second=0, microsecond=0)
+        if reference_time is not None
+        else datetime.now(PKT_TZ).replace(second=0, microsecond=0)
+    )
+    options = [
+        SpendingPeriod.TODAY,
+        SpendingPeriod.LAST_7_DAYS,
+        SpendingPeriod.THIS_MONTH,
+    ]
+    period_choice = st.radio(
+        "Spending period (PKT)",
+        options=options,
+        index=options.index(default_period),
+        format_func=lambda p: SPENDING_PERIOD_LABELS[p],
+        horizontal=True,
+        key=f"{key_prefix}_period_radio",
+    )
+    summary = compute_spending_analytics(
+        personal,
+        period=period_choice,
+        reference_time=now_pkt,
+    )
+
+    surplus_str = (
+        f"+Rs. {summary.current_surplus_pkr:,} surplus"
+        if summary.current_shortfall_pkr == 0
+        else f"-Rs. {summary.current_shortfall_pkr:,} shortfall"
+    )
+    surplus_tone = "green" if summary.current_shortfall_pkr == 0 else "red"
+    st.markdown(
+        (
+            '<div class="ub-today-greet" style="margin-bottom:0.55rem;">'
+            "<div>"
+            '<div style="font-size:0.75rem;color:#64748B;text-transform:uppercase;letter-spacing:0.04em;">Current Account State (Separate from Period Totals)</div>'
+            f'<div style="font-size:1.05rem;font-weight:700;color:{COLOR_NAVY};">Current Balance: {escape_text(format_pkr(summary.current_balance_pkr))}</div>'
+            "</div>"
+            f"<div>{status_badge_html(surplus_str, surplus_tone)}</div>"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+
+    net_tone = (
+        "green"
+        if summary.net_cash_flow_pkr > 0
+        else ("red" if summary.net_cash_flow_pkr < 0 else "neutral")
+    )
+    largest_sub = (
+        f"Rs. {summary.largest_category_amount_pkr:,} recorded"
+        if summary.largest_category_amount_pkr > 0
+        else "Log expenses to compare"
+    )
+    kpi_cards = [
+        (
+            f"Recorded Spending ({summary.period_label})",
+            format_pkr(summary.recorded_spending_pkr),
+            f"{summary.expense_count} expense(s)",
+            "amber" if summary.recorded_spending_pkr > 0 else "neutral",
+        ),
+        (
+            f"Recorded Income ({summary.period_label})",
+            format_pkr(summary.recorded_income_pkr),
+            f"{summary.income_count} income entry(ies)",
+            "green" if summary.recorded_income_pkr > 0 else "neutral",
+        ),
+        (
+            f"Net Cash Flow ({summary.period_label})",
+            format_pkr(summary.net_cash_flow_pkr, signed=True),
+            "Income minus recorded spending",
+            net_tone,
+        ),
+        (
+            "Largest Expense Category",
+            summary.largest_category_label,
+            largest_sub,
+            "neutral",
+        ),
+    ]
+    k_cols = st.columns(4)
+    for col, (lbl, val, sub, tone) in zip(k_cols, kpi_cards):
+        tone_cls = f"tone-{tone}" if tone in ("green", "amber", "red") else ""
+        with col:
+            st.markdown(
+                (
+                    '<div class="ub-kpi-card" style="margin-bottom:0.55rem;">'
+                    f'<div class="ub-kpi-label">{escape_text(lbl)}</div>'
+                    f'<div class="ub-kpi-value {tone_cls}" style="font-size:1.1rem;">{escape_text(val)}</div>'
+                    f'<div class="ub-kpi-sub">{escape_text(sub)}</div>'
+                    "</div>"
+                ),
+                unsafe_allow_html=True,
+            )
+
+    if summary.correction_count > 0:
+        st.caption(
+            f"{summary.correction_count} balance correction(s) in this period are listed below "
+            "and excluded from recorded spending, income, net cash flow, and category totals."
+        )
+
+    _render_category_bar_chart(summary)
+
+    st.markdown(f"**Recorded Transactions ({summary.period_label} · Newest First)**")
+    if not summary.transactions:
+        st.info(
+            f"No recorded transactions for {summary.period_label.lower()} "
+            f"({summary.start_date.strftime('%b %d')} – {summary.end_date.strftime('%b %d, %Y')} PKT)."
+        )
+    else:
+        tx_df = pd.DataFrame(
+            [
+                {
+                    "Date (PKT)": row.transaction_date.strftime("%b %d, %Y"),
+                    "Description": row.description,
+                    "Type": row.type_label,
+                    "Category": row.category_label,
+                    "Amount": row.amount_display,
+                }
+                for row in summary.transactions
+            ]
+        )
+        st.dataframe(tx_df, use_container_width=True, hide_index=True)
+
+
 def render_my_spending_tab(
     *,
     personal: PersonalProfileData,

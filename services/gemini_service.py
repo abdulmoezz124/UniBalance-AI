@@ -201,6 +201,7 @@ class VoiceCommandAction(str, Enum):
     LOG_EXPENSE = "log_expense"
     LOG_INCOME = "log_income"
     SET_BALANCE = "set_balance"
+    UPDATE_SLEEP_SCHEDULE = "update_sleep_schedule"
     NO_OP = "no_op"
 
 
@@ -233,6 +234,9 @@ class VoiceCommandIntent(BaseModel):
     transaction_category: Optional[str] = Field(default=None)
     transaction_description: Optional[str] = Field(default=None)
     transaction_date_iso: Optional[str] = Field(default=None)
+    bedtime_hhmm: Optional[str] = Field(default=None)
+    wake_hhmm: Optional[str] = Field(default=None)
+    is_permanent_sleep_change: Optional[bool] = Field(default=None)
 
 
 class GeminiCallResult(BaseModel, Generic[T]):
@@ -292,6 +296,7 @@ Rules:
   - log_expense: money actually spent (e.g. "I spent Rs. 350 on lunch.") -> amount_pkr, transaction_category (food, transport, academics, bills_dues, entertainment, other), transaction_description (short label, never raw transcript).
   - log_income: money actually received (e.g. "I received Rs. 1,000 allowance.") -> amount_pkr, transaction_category (allowance, other), transaction_description.
   - set_balance: explicit balance correction (e.g. "My actual balance is Rs. 4,000.") -> amount_pkr, transaction_description.
+  - update_sleep_schedule: recurring daily sleep window change (e.g. "Set my daily sleep schedule to 10 PM to 6 AM and replan tomorrow") -> bedtime_hhmm (24h HH:MM), wake_hhmm (24h HH:MM), is_permanent_sleep_change (true only when clearly recurring/permanent; set clarification_needed=true for "tonight only" or ambiguous times lacking AM/PM or 24h format).
 - Resolve relative dates/times in Asia/Karachi (+05:00) using ref_pkt and weekday with minute 00 for whole-hour times. Keep notes and transaction_description concise. Return compact valid JSON matching the schema."""
 
 

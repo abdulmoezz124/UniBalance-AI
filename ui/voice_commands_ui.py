@@ -25,7 +25,7 @@ from services.browser_storage import (
     KEY_STORAGE_AVAILABLE,
     KEY_STORAGE_WARNING,
 )
-from services.gemini_service import GeminiService
+from services.gemini_service import GeminiService, VoiceCommandAction
 from ui.profile_manager import persist_custom_profile_update
 from ui.styles import (
     COLOR_AMBER,
@@ -129,6 +129,13 @@ def confirm_active_update_preview(
     applied_ids.add(preview.command_id)
     state[KEY_APPLIED_COMMAND_IDS] = applied_ids
     state[KEY_UPDATE_PREVIEW] = None
+
+    # Invalidate stale decision/replan views immediately when recurring sleep schedule changes
+    if preview.action == VoiceCommandAction.UPDATE_SLEEP_SCHEDULE:
+        state["ub_agent_result"] = None
+        state["ub_daily_disruption_min"] = 0
+        state["ub_daily_disruption_mode"] = "none"
+        state["ub_daily_disruption_reason"] = ""
 
     queued_browser_save = persist_custom_profile_update(state, committed)
     if queued_browser_save:

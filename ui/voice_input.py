@@ -368,62 +368,76 @@ def render_profile_selector(profiles: list[StudentProfile]) -> StudentProfile:
 
     active_preview_id = st.session_state.get(KEY_SELECTED_PROFILE_ID, profile_ids[0])
     is_custom_selected = active_preview_id == CUSTOM_PROFILE_ID
+    preview_profile = profiles_by_id.get(active_preview_id, profiles[0])
     if is_custom_selected:
         st_label, st_tone = get_storage_status_badge(st.session_state)
+        exp_label = f"Profile & Settings · {preview_profile.name} ({st_label})"
         badge_html = (
             status_badge_html("My Profile", "green")
             + " "
             + status_badge_html(st_label, st_tone)
         )
     else:
+        exp_label = f"Profile & Settings · {preview_profile.name} (Demo)"
         badge_html = status_badge_html("Demo Profile", "blue")
 
-    # Place label + badge cleanly above the dropdown row with clear vertical separation
-    st.markdown(
-        '<div class="ub-field-head">'
-        '<span class="ub-field-label">Student Profile</span>'
-        f"{badge_html}"
-        "</div>",
-        unsafe_allow_html=True,
+    from ui.profile_manager import KEY_PROFILE_FEEDBACK
+    from services.browser_storage import KEY_FORGET_CONFIRM_OPEN, KEY_STORAGE_WARNING
+
+    auto_expand_settings = bool(
+        st.session_state.get(KEY_PROFILE_EDITOR_MODE)
+        or st.session_state.get(KEY_FORGET_CONFIRM_OPEN)
+        or st.session_state.get(KEY_STORAGE_WARNING)
+        or st.session_state.get(KEY_PROFILE_FEEDBACK)
     )
-    col_sel, col_meta = st.columns([2.1, 2.9], vertical_alignment="center")
-    with col_sel:
-        selected_id = st.selectbox(
-            "Student Profile",
-            options=profile_ids,
-            format_func=_format_profile,
-            key=KEY_SELECTED_PROFILE_ID,
-            label_visibility="collapsed",
+
+    with st.expander(exp_label, expanded=auto_expand_settings):
+        # Place label + badge cleanly above the dropdown row with clear vertical separation
+        st.markdown(
+            '<div class="ub-field-head">'
+            '<span class="ub-field-label">Student Profile</span>'
+            f"{badge_html}"
+            "</div>",
+            unsafe_allow_html=True,
         )
-    handle_profile_change(st.session_state, selected_id)
-    profile = profiles_by_id[selected_id]
-    custom_data = get_custom_profile(st.session_state)
+        col_sel, col_meta = st.columns([2.1, 2.9], vertical_alignment="center")
+        with col_sel:
+            selected_id = st.selectbox(
+                "Student Profile",
+                options=profile_ids,
+                format_func=_format_profile,
+                key=KEY_SELECTED_PROFILE_ID,
+                label_visibility="collapsed",
+            )
+        handle_profile_change(st.session_state, selected_id)
+        profile = profiles_by_id[selected_id]
+        custom_data = get_custom_profile(st.session_state)
 
-    with col_meta:
-        if selected_id == CUSTOM_PROFILE_ID and custom_data is not None:
-            st.markdown(
-                render_custom_profile_summary_html(custom_data, st.session_state),
-                unsafe_allow_html=True,
-            )
-        else:
-            meta_text = (
-                f"{profile.university_year} · Essentials: Rs. {profile.default_daily_essential_pkr:,}/day · "
-                f"Protected sleep: {profile.min_sleep_minutes // 60}h"
-            )
-            st.markdown(
-                f'<div class="ub-profile-meta">{escape_text(meta_text)}'
-                f'<div class="ub-profile-hint">Sample defaults can be overridden by the details you provide.</div>'
-                f"</div>",
-                unsafe_allow_html=True,
-            )
+        with col_meta:
+            if selected_id == CUSTOM_PROFILE_ID and custom_data is not None:
+                st.markdown(
+                    render_custom_profile_summary_html(custom_data, st.session_state),
+                    unsafe_allow_html=True,
+                )
+            else:
+                meta_text = (
+                    f"{profile.university_year} · Essentials: Rs. {profile.default_daily_essential_pkr:,}/day · "
+                    f"Protected sleep: {profile.min_sleep_minutes // 60}h"
+                )
+                st.markdown(
+                    f'<div class="ub-profile-meta">{escape_text(meta_text)}'
+                    f'<div class="ub-profile-hint">Sample defaults can be overridden by the details you provide.</div>'
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
 
-    render_profile_action_bar(
-        st.session_state,
-        clear_results_fn=clear_result_state,
-        selected_profile_key=KEY_SELECTED_PROFILE_ID,
-        active_profile_key=KEY_ACTIVE_PROFILE_ID,
-        default_demo_profile_id=profiles[0].id,
-    )
+        render_profile_action_bar(
+            st.session_state,
+            clear_results_fn=clear_result_state,
+            selected_profile_key=KEY_SELECTED_PROFILE_ID,
+            active_profile_key=KEY_ACTIVE_PROFILE_ID,
+            default_demo_profile_id=profiles[0].id,
+        )
     return profile
 
 
@@ -465,17 +479,15 @@ def render_voice_and_text_input(
 
     if show_heading:
         st.markdown(
-            '<div class="ub-home-heading">What decision are you facing?</div>'
+            '<div class="ub-home-heading">What would you like to do?</div>'
             '<p class="ub-home-sub">'
-            "Describe your decision, budget, deadlines and available time. "
-            "UniBalance will compare your options and check what actually works."
+            "Ask a question or log an update using voice or text."
             "</p>",
             unsafe_allow_html=True,
         )
     else:
         st.caption(
-            "Describe your decision, budget, deadlines and available time. "
-            "Review your words before asking UniBalance."
+            "Ask a question or log an update using voice or text. Review your words before submitting."
         )
 
     recorder_key = f"ub_audio_recorder_{st.session_state[KEY_AUDIO_WIDGET_VERSION]}"
@@ -522,8 +534,9 @@ def render_voice_and_text_input(
         if last_tx.get("ok"):
             tx_sec = last_tx.get("processing_ms", 0) / 1000.0
             st.success(
-                f"Transcribed offline in {tx_sec:.2f}s. Review or edit the text below before analyzing."
+                f"Transcribed offline in {tx_sec:.2f}s. Review or edit the text below before submitting."
             )
+            st.caption("If the browser recorder shows an error, your editable text is kept — you can continue by typing.")
         elif last_tx.get("error_message"):
             st.warning(last_tx["error_message"])
 
@@ -531,19 +544,15 @@ def render_voice_and_text_input(
     st.text_area(
         "Your decision details",
         key=KEY_DECISION_TEXT,
-        height=148,
-        placeholder=(
-            "Example: I have Rs. 3,000 left for 5 days, daily essentials are Rs. 500, "
-            "an OS assignment takes 2 hours due tonight at 11 PM, and friends invited me "
-            "to dinner from 6 PM to 9 PM costing Rs. 800. What should I do?"
-        ),
+        height=112,
+        placeholder="Can I spend Rs. 350 and still manage this week?",
         help="Review and edit your transcript, or type directly without using the microphone.",
     )
 
     has_text = bool(str(st.session_state.get(KEY_DECISION_TEXT, "")).strip())
     preview_clicked = False
     if on_preview_update is not None:
-        col_analyze, col_preview, col_clear = st.columns([1.65, 1.55, 1.0])
+        col_analyze, col_preview, col_clear = st.columns([1.55, 1.5, 1.15])
         with col_analyze:
             analyze_clicked = st.button(
                 "Analyze Decision",
@@ -557,7 +566,7 @@ def render_voice_and_text_input(
                 key="ub_btn_preview_update",
                 use_container_width=True,
                 disabled=not has_text,
-                help="Parse one profile update (activity, task, priority, progress, or balance/expense/income) and review it before confirming.",
+                help="Parse one profile update (activity, task, priority, progress, sleep schedule, or balance/expense/income) and review it before confirming.",
             )
         with col_clear:
             st.button(
@@ -566,8 +575,15 @@ def render_voice_and_text_input(
                 on_click=clear_input_state,
                 args=(st.session_state,),
             )
+        st.caption(
+            "**Analyze Decision** — Explore what happens without changing your data. "
+            "**Preview Update** — Review a change before saving it."
+        )
+        st.caption(
+            "Examples: `Can I spend Rs. 350?` → Analyze Decision · `I spent Rs. 350.` → Preview Update"
+        )
     else:
-        col_analyze, col_clear = st.columns([2.2, 1])
+        col_analyze, col_clear = st.columns([2.2, 1.1])
         with col_analyze:
             analyze_clicked = st.button(
                 "Analyze Decision",
@@ -582,6 +598,10 @@ def render_voice_and_text_input(
                 on_click=clear_input_state,
                 args=(st.session_state,),
             )
+        st.caption(
+            "**Analyze Decision** — Explore what happens without changing your data. "
+            "Create a profile in **Profile & Settings** to save updates with **Preview Update**."
+        )
 
     if preview_clicked and has_text and on_preview_update is not None:
         on_preview_update()

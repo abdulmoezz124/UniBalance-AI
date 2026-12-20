@@ -2,29 +2,31 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime
 import html
+from pathlib import Path
 from typing import Optional
 
 from core.agent import OptionSource
 from core.schemas import AssumptionSource, PKT_TZ, VerificationStatus
 
 # Semantic Palette (light SaaS theme)
-COLOR_BG = "#F8FAFC"
+COLOR_BG = "#FAF9F6"
 COLOR_CARD = "#FFFFFF"
-COLOR_NAVY = "#0F172A"
+COLOR_NAVY = "#182B49"
 COLOR_MUTED = "#475569"
-COLOR_BORDER = "#E2E8F0"
-COLOR_TEAL = "#0D9488"
-COLOR_BLUE = "#2563EB"
-COLOR_GREEN = "#059669"
-COLOR_GREEN_BG = "#ECFDF5"
-COLOR_AMBER = "#D97706"
-COLOR_AMBER_BG = "#FFFBEB"
-COLOR_RED = "#DC2626"
-COLOR_RED_BG = "#FEF2F2"
-COLOR_BLUE_BG = "#EFF6FF"
-COLOR_SLATE_BG = "#F1F5F9"
+COLOR_BORDER = "#E6E2D8"
+COLOR_TEAL = "#087F78"
+COLOR_BLUE = "#5B4BC4"
+COLOR_GREEN = "#087F78"
+COLOR_GREEN_BG = "#DDF5E9"
+COLOR_AMBER = "#B45309"
+COLOR_AMBER_BG = "#FFF1C9"
+COLOR_RED = "#E97862"
+COLOR_RED_BG = "#FDE8E4"
+COLOR_BLUE_BG = "#EDE9FE"
+COLOR_SLATE_BG = "#F3F1EC"
 
 
 # ---------------------------------------------------------------------------
@@ -128,17 +130,17 @@ def verification_tone(status: VerificationStatus, *, unconfirmed: bool = False) 
 
 CUSTOM_CSS = """
 <style>
-/* Base layout & typography — clear Streamlit's fixed top toolbar (~56px) cleanly */
+/* Base layout & typography — clear Streamlit's fixed top toolbar cleanly */
 [data-testid="stMainBlockContainer"],
 .block-container {
     max-width: 1180px;
-    padding-top: 4.1rem !important;
-    padding-bottom: 2.25rem !important;
+    padding-top: 3.65rem !important;
+    padding-bottom: 1.75rem !important;
 }
 
 /* Compact vertical rhythm between native Streamlit blocks without crowding labels */
 [data-testid="stVerticalBlock"] {
-    gap: 0.65rem;
+    gap: 0.55rem;
 }
 
 h1, h2, h3, h4 {
@@ -188,15 +190,38 @@ h1, h2, h3, h4 {
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 0.6rem;
-    padding: 0 0 0.7rem 0;
+    gap: 0.55rem;
+    padding: 0 0 0.5rem 0;
     border-bottom: 1px solid #E2E8F0;
-    margin-bottom: 0.75rem;
+    margin-bottom: 0.5rem;
+}
+.ub-header-right {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+}
+.ub-header-student {
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: #0F172A;
 }
 .ub-brand-wrap {
     display: flex;
-    align-items: center;
-    gap: 0.65rem;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.12rem;
+    min-width: 0;
+}
+.ub-logo-img {
+    height: 38px;
+    width: auto;
+    max-width: 100%;
+    object-fit: contain;
+    display: block;
+}
+.ub-logo-img-lg {
+    height: 46px;
 }
 .ub-logo-mark {
     width: 36px;
@@ -222,7 +247,50 @@ h1, h2, h3, h4 {
 .ub-tagline {
     font-size: 0.86rem;
     color: #475569;
-    margin: 0.08rem 0 0 0;
+    margin: 0.04rem 0 0 0;
+}
+.ub-tour-target {
+    border: 2px solid #0D9488;
+    border-radius: 12px;
+    padding: 0.7rem 0.9rem;
+    background: #F0FDFA;
+    margin: 0.25rem 0 0.55rem 0;
+}
+.ub-tour-eyebrow {
+    font-size: 0.76rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #087F78;
+    margin-bottom: 0.25rem;
+}
+.ub-tour-tip {
+    font-size: 0.93rem;
+    color: #182B49;
+    margin: 0;
+    line-height: 1.48;
+}
+.ub-tour-question {
+    font-size: 1.04rem;
+    font-weight: 700;
+    color: #182B49;
+    margin: 0 0 0.35rem 0;
+    line-height: 1.3;
+}
+.ub-tour-meta {
+    font-size: 0.88rem;
+    color: #182B49;
+    line-height: 1.48;
+    margin: 0 0 0.35rem 0;
+}
+.ub-tour-inspect {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #087F78;
+    margin: 0.25rem 0 0 0;
+}
+.ub-demo-nav-row {
+    margin: 0.25rem 0 0.45rem 0;
 }
 
 /* Inline field header with badge — clear separation below header divider and above widgets */
@@ -345,34 +413,42 @@ h1, h2, h3, h4 {
     line-height: 1.3;
     white-space: nowrap;
 }
-.ub-badge-green { background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; }
-.ub-badge-amber { background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A; }
-.ub-badge-red { background: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA; }
-.ub-badge-blue { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; }
-.ub-badge-neutral { background: #F1F5F9; color: #334155; border: 1px solid #CBD5E1; }
+.ub-badge-green { background: #DDF5E9; color: #182B49; border: 1px solid #9EE0C0; }
+.ub-badge-amber { background: #FFF1C9; color: #182B49; border: 1px solid #EBD483; }
+.ub-badge-red { background: #FDE8E4; color: #182B49; border: 1px solid #E97862; }
+.ub-badge-blue { background: #EDE9FE; color: #182B49; border: 1px solid #C4B5FD; }
+.ub-badge-neutral { background: #F3F1EC; color: #182B49; border: 1px solid #DCD7CC; }
 
 /* White surface cards */
 .ub-card {
     background: #FFFFFF;
-    border: 1px solid #E2E8F0;
+    border: 1px solid #E6E2D8;
     border-radius: 12px;
     padding: 1.15rem 1.25rem;
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    box-shadow: 0 1px 2px rgba(24, 43, 73, 0.04);
     margin-bottom: 0.85rem;
 }
 
-/* Recommendation hero card */
+/* Recommendation hero card — warm yellow surface for time & next action */
 .ub-rec-card {
-    background: #FFFFFF;
-    border: 1px solid #E2E8F0;
-    border-left: 5px solid #0D9488;
+    background: #FFFDF4;
+    border: 1px solid #F2DF9F;
+    border-left: 5px solid #087F78;
     border-radius: 12px;
     padding: 1.25rem 1.4rem;
-    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+    box-shadow: 0 1px 4px rgba(24, 43, 73, 0.05);
     margin-bottom: 1rem;
 }
-.ub-rec-card.ub-rec-amber { border-left-color: #D97706; }
-.ub-rec-card.ub-rec-red { border-left-color: #DC2626; }
+.ub-rec-card.ub-rec-amber {
+    background: #FFF7EE;
+    border-color: #F4C7B8;
+    border-left-color: #E97862;
+}
+.ub-rec-card.ub-rec-red {
+    background: #FDE8E4;
+    border-color: #E97862;
+    border-left-color: #E97862;
+}
 .ub-rec-top {
     display: flex;
     align-items: center;
@@ -386,17 +462,17 @@ h1, h2, h3, h4 {
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: #0D9488;
+    color: #087F78;
 }
 .ub-rec-title {
     font-size: 1.32rem;
     font-weight: 700;
-    color: #0F172A;
+    color: #182B49;
     margin: 0.15rem 0 0.5rem 0;
 }
 .ub-rec-body {
     font-size: 0.94rem;
-    color: #334155;
+    color: #182B49;
     line-height: 1.5;
     margin: 0 0 0.85rem 0;
 }
@@ -405,34 +481,47 @@ h1, h2, h3, h4 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 0.75rem;
     padding-top: 0.75rem;
-    border-top: 1px solid #F1F5F9;
+    border-top: 1px solid #EFE4BE;
 }
 .ub-rec-fact-label {
     font-size: 0.74rem;
     font-weight: 600;
     text-transform: uppercase;
-    color: #64748B;
+    color: #475569;
     margin-bottom: 0.2rem;
 }
 .ub-rec-fact-val {
     font-size: 0.88rem;
-    color: #0F172A;
+    color: #182B49;
     line-height: 1.4;
 }
 
-/* KPI grid */
+/* KPI grid with semantic surface tints */
 .ub-kpi-card {
     background: #FFFFFF;
-    border: 1px solid #E2E8F0;
-    border-radius: 11px;
+    border: 1px solid #E6E2D8;
+    border-radius: 12px;
     padding: 0.95rem 1.05rem;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    box-shadow: 0 1px 2px rgba(24, 43, 73, 0.03);
     height: 100%;
+}
+[data-testid="stHorizontalBlock"]:has(.ub-kpi-card) > [data-testid="stColumn"]:nth-child(1) .ub-kpi-card {
+    background: #FFF9E6;
+    border-color: #F2DF9F;
+}
+[data-testid="stHorizontalBlock"]:has(.ub-kpi-card) > [data-testid="stColumn"]:nth-child(2) .ub-kpi-card,
+[data-testid="stHorizontalBlock"]:has(.ub-kpi-card) > [data-testid="stColumn"]:nth-child(3) .ub-kpi-card {
+    background: #F5F2FF;
+    border-color: #DDD6FE;
+}
+[data-testid="stHorizontalBlock"]:has(.ub-kpi-card) > [data-testid="stColumn"]:nth-child(4) .ub-kpi-card {
+    background: #EBF9F2;
+    border-color: #B4E8CD;
 }
 .ub-kpi-label {
     font-size: 0.76rem;
     font-weight: 600;
-    color: #64748B;
+    color: #475569;
     text-transform: uppercase;
     letter-spacing: 0.04em;
     margin-bottom: 0.35rem;
@@ -440,15 +529,15 @@ h1, h2, h3, h4 {
 .ub-kpi-value {
     font-size: 1.42rem;
     font-weight: 700;
-    color: #0F172A;
+    color: #182B49;
     line-height: 1.2;
 }
-.ub-kpi-value.tone-green { color: #047857; }
-.ub-kpi-value.tone-amber { color: #B45309; }
-.ub-kpi-value.tone-red { color: #B91C1C; }
+.ub-kpi-value.tone-green { color: #087F78; }
+.ub-kpi-value.tone-amber { color: #9A5B00; }
+.ub-kpi-value.tone-red { color: #B43C25; }
 .ub-kpi-sub {
     font-size: 0.8rem;
-    color: #64748B;
+    color: #475569;
     margin-top: 0.25rem;
 }
 
@@ -506,9 +595,9 @@ h1, h2, h3, h4 {
     margin-top: 0.65rem;
     padding: 0.55rem 0.7rem;
     border-radius: 8px;
-    background: #FEF2F2;
-    border: 1px solid #FECACA;
-    color: #991B1B;
+    background: #FDE8E4;
+    border: 1px solid #E97862;
+    color: #182B49;
     font-size: 0.82rem;
     line-height: 1.4;
 }
@@ -516,9 +605,9 @@ h1, h2, h3, h4 {
     margin-top: 0.55rem;
     padding: 0.5rem 0.65rem;
     border-radius: 8px;
-    background: #FFFBEB;
-    border: 1px solid #FDE68A;
-    color: #92400E;
+    background: #FFF1C9;
+    border: 1px solid #EBD483;
+    color: #182B49;
     font-size: 0.81rem;
     line-height: 1.4;
 }
@@ -704,6 +793,78 @@ h1, h2, h3, h4 {
     padding: 0.25rem 0;
 }
 
+/* Warm human-centered theme overrides (Sunsama / Headspace / Todoist palette) */
+html, body, .stApp, [data-testid="stAppViewContainer"] {
+    background-color: #FAF9F6 !important;
+    color: #182B49 !important;
+}
+h1, h2, h3, h4, .ub-home-heading, .ub-section-title, .ub-rec-title, .ub-matrix-title, .ub-demo-title, .ub-audit-stage {
+    color: #182B49 !important;
+}
+[data-testid="stBaseButton-primary"] {
+    background-color: #087F78 !important;
+    border-color: #087F78 !important;
+    color: #FFFFFF !important;
+    font-weight: 600 !important;
+}
+[data-testid="stBaseButton-primary"]:hover:not(:disabled) {
+    background-color: #066660 !important;
+    border-color: #066660 !important;
+}
+[data-testid="stBaseButton-secondary"]:hover:not(:disabled) {
+    border-color: #087F78 !important;
+    background-color: #DDF5E9 !important;
+    color: #182B49 !important;
+}
+[data-testid="stTabs"] [data-baseweb="tab-list"] {
+    gap: 0.35rem;
+    border-bottom: 1px solid #E6E2D8;
+}
+[data-testid="stTabs"] [data-baseweb="tab"] {
+    color: #475569;
+    font-weight: 600;
+    border-radius: 8px 8px 0 0;
+    padding: 0.45rem 0.85rem;
+}
+[data-testid="stTabs"] [aria-selected="true"] {
+    color: #087F78 !important;
+    background-color: #FFFFFF !important;
+    border-bottom: 2px solid #087F78 !important;
+}
+.ub-tour-target {
+    border: 2px solid #087F78 !important;
+    border-radius: 14px !important;
+    padding: 0.9rem 1.05rem !important;
+    background: #FFF9E6 !important;
+    margin: 0.35rem 0 0.7rem 0 !important;
+}
+.ub-demo-card:hover {
+    border-color: #087F78 !important;
+    box-shadow: 0 2px 6px rgba(8, 127, 120, 0.10) !important;
+}
+.ub-demo-icon {
+    background: #DDF5E9 !important;
+    border-color: #9EE0C0 !important;
+    color: #087F78 !important;
+}
+.ub-demo-student {
+    color: #087F78 !important;
+}
+.ub-opt-card.ub-opt-recommended {
+    border: 2px solid #087F78 !important;
+    background: #FFFFFF !important;
+}
+.ub-opt-card.ub-opt-rejected {
+    border-color: #E97862 !important;
+    background: #FFF9F8 !important;
+}
+.ub-matrix-green { border-top-color: #087F78 !important; }
+.ub-matrix-red { border-top-color: #E97862 !important; }
+.ub-matrix-item {
+    background: #FAF9F6 !important;
+    border-color: #E6E2D8 !important;
+}
+
 /* Mobile responsiveness */
 @media (max-width: 768px) {
     [data-testid="stMainBlockContainer"],
@@ -721,9 +882,34 @@ h1, h2, h3, h4 {
     .ub-kpi-value {
         font-size: 1.25rem;
     }
+    .ub-logo-img {
+        height: 30px;
+    }
+    .ub-logo-img-lg {
+        height: 36px;
+    }
 }
 </style>
 """
+
+
+_LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "unibalance.png"
+_LOGO_DATA_URI_CACHE: Optional[str] = None
+
+
+def _get_logo_data_uri() -> Optional[str]:
+    """Load assets/unibalance.png once as a base64 data URI, or None if unavailable."""
+    global _LOGO_DATA_URI_CACHE
+    if _LOGO_DATA_URI_CACHE is not None:
+        return _LOGO_DATA_URI_CACHE
+    try:
+        if _LOGO_PATH.is_file():
+            encoded = base64.b64encode(_LOGO_PATH.read_bytes()).decode("ascii")
+            _LOGO_DATA_URI_CACHE = f"data:image/png;base64,{encoded}"
+            return _LOGO_DATA_URI_CACHE
+    except OSError:
+        return None
+    return None
 
 
 def inject_styles() -> None:
@@ -733,25 +919,52 @@ def inject_styles() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 
-def render_brand_header(mode_badge: Optional[tuple[str, str]] = None) -> None:
-    """Render the compact brand header with tagline and optional status pill."""
+def render_brand_header(
+    mode_badge: Optional[tuple[str, str]] = None,
+    *,
+    prominent: bool = False,
+    student_label: Optional[str] = None,
+    status_badge: Optional[tuple[str, str]] = None,
+) -> None:
+    """Render the compact official wordmark logo header with student name and status pills."""
     import streamlit as st
 
-    badge_html = (
-        status_badge_html(mode_badge[0], mode_badge[1]) if mode_badge is not None else ""
-    )
+    right_parts: list[str] = []
+    if student_label:
+        right_parts.append(f'<span class="ub-header-student">{escape_text(student_label)}</span>')
+    if status_badge is not None:
+        right_parts.append(status_badge_html(status_badge[0], status_badge[1]))
+    if mode_badge is not None:
+        right_parts.append(status_badge_html(mode_badge[0], mode_badge[1]))
+    right_html = "".join(right_parts)
+
+    logo_uri = _get_logo_data_uri()
+    if logo_uri:
+        img_cls = "ub-logo-img ub-logo-img-lg" if prominent else "ub-logo-img"
+        brand_inner = (
+            f'<img class="{img_cls}" src="{logo_uri}" alt="UniBalance AI">'
+            + (
+                '<div class="ub-tagline">See the consequences before you make the decision.</div>'
+                if prominent
+                else ""
+            )
+        )
+    else:
+        brand_inner = (
+            '<div class="ub-brand-name">UniBalance AI</div>'
+            + (
+                '<div class="ub-tagline">See the consequences before you make the decision.</div>'
+                if prominent
+                else ""
+            )
+        )
+
     st.markdown(
-        f"""
-        <div class="ub-header">
-            <div class="ub-brand-wrap">
-                <div class="ub-logo-mark">UB</div>
-                <div>
-                    <div class="ub-brand-name">UniBalance AI</div>
-                    <div class="ub-tagline">See the consequences before you make the decision.</div>
-                </div>
-            </div>
-            <div>{badge_html}</div>
-        </div>
-        """,
+        (
+            '<div class="ub-header">'
+            f'<div class="ub-brand-wrap">{brand_inner}</div>'
+            f'<div class="ub-header-right">{right_html}</div>'
+            '</div>'
+        ),
         unsafe_allow_html=True,
     )

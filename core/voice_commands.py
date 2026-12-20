@@ -13,7 +13,7 @@ Security & correctness guarantees:
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time as dt_time, timedelta
 import hashlib
 import json
 import re
@@ -30,6 +30,7 @@ from core.profiles import (
     PersonalProfileData,
     ProfileValidationError,
     check_profile_storage_capacity,
+    compute_sleep_duration_minutes,
     make_stable_slug,
 )
 from core.schemas import (
@@ -37,11 +38,16 @@ from core.schemas import (
     AcademicTask,
     ActivityCategory,
     ActivityInputSource,
+    DailyWindow,
     PKT_TZ,
     TRANSACTION_CATEGORY_LABELS,
     TransactionCategory,
     TransactionRecord,
     TransactionType,
+)
+from core.timetable import (
+    format_minute_of_day_pkt,
+    validate_weekly_timetable_rules,
 )
 from services.gemini_service import (
     GeminiService,
@@ -586,6 +592,8 @@ def build_update_preview(
         return _preview_log_income(personal, intent, ref_pkt, cmd_id, base)
     if intent.action == VoiceCommandAction.SET_BALANCE:
         return _preview_set_balance(personal, intent, ref_pkt, cmd_id, base)
+    if intent.action == VoiceCommandAction.UPDATE_SLEEP_SCHEDULE:
+        return _preview_update_sleep_schedule(personal, intent, ref_pkt, base)
 
     return CommandPreview(
         **base,
@@ -1165,6 +1173,404 @@ def _preview_log_income(
     )
 
 
+_SLEEP_KEYWORDS_RE = re.compile(r"\b(sleep|sleeping|bedtime|wake(?:\s*-?\s*up)?)\b", re.I)
+_SLEEP_TEMP_RE = re.compile(
+    r"\b(tonight\s+only|just\s+tonight|only\s+tonight|for\s+tonight|one\s+night|this\s+night\s+only|temporarily|temporary)\b",
+    re.I,
+)
+_SLEEP_PERM_RE = re.compile(
+    r"\b(permanently|permanent|daily|every\s+day|everyday|recurring|every\s+night|sleep\s+schedule|sleeping\s+hours|change\s+my\s+sleep|update\s+my\s+sleep|set\s+my\s+bedtime|set\s+my\s+sleep)\b",
+    re.I,
+)
+_UNRELATED_ACTION_RE = re.compile(
+    r"\b(i\s+spent|spent\s+rs|paid\s+rs|i\s+received|received\s+rs|actual\s+balance|add\s+a\s+|add\s+task|set\s+.*priority|log\s+lunch|log\s+gaming|log\s+commute|i\s+completed\s+\d+)\b",
+    re.I,
+)
+_TIME_TOKEN_RE = re.compile(
+    r"\b(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*(?P<mer>am|pm)?\b",
+    re.I,
+)
+_BARE_RANGE_RE = re.compile(
+    r"\b(?P<h1>\d{1,2})(?::(?P<m1>\d{2}))?\s*(?:to|-|until)\s*(?P<h2>\d{1,2})(?::(?P<m2>\d{2}))?\b",
+    re.I,
+)
+
+
+def _normalize_sleep_text(text: str) -> str:
+    s = text.strip().lower()
+    s = re.sub(r"\bp\.?\s*m\.?(?=\s|$|[,.;:])", "pm", s)
+    s = re.sub(r"\ba\.?\s*m\.?(?=\s|$|[,.;:])", "am", s)
+    s = re.sub(r"\bin\s+the\s+morning\b", "am", s)
+    s = re.sub(r"\bat\s+night\b", "pm", s)
+    s = re.sub(r"\bin\s+the\s+evening\b", "pm", s)
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _to_24h_hhmm(hour: int, minute: int, mer: Optional[str]) -> Optional[str]:
+    if minute < 0 or minute > 59:
+        return None
+    if mer:
+        m_low = mer.lower()
+        if hour < 1 or hour > 12:
+            return None
+        if m_low == "am":
+            h24 = 0 if hour == 12 else hour
+        else:
+            h24 = 12 if hour == 12 else hour + 12
+    else:
+        if hour < 0 or hour > 23:
+            return None
+        h24 = hour
+    return f"{h24:02d}:{minute:02d}"
+
+
+def _parse_hhmm_to_minute(raw: Optional[str]) -> Optional[int]:
+    if not raw or not raw.strip():
+        return None
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", raw.strip())
+    if not m:
+        return None
+    h, mn = int(m.group(1)), int(m.group(2))
+    if not (0 <= h <= 23 and 0 <= mn <= 59):
+        return None
+    return h * 60 + mn
+
+
+def parse_explicit_sleep_command(user_text: str) -> Optional[VoiceCommandIntent]:
+    """Deterministically parse explicit recurring sleep-window updates (0 Gemini calls).
+
+    Returns None when the message does not appear to be about sleep hours so ordinary
+    commands continue through the existing Gemini command parser.
+    """
+    raw = user_text.strip()
+    if not raw or not _SLEEP_KEYWORDS_RE.search(raw):
+        return None
+
+    norm = _normalize_sleep_text(raw)
+
+    # Do not intercept unrelated second mutations bundled with sleep
+    if _UNRELATED_ACTION_RE.search(norm):
+        return VoiceCommandIntent(
+            action=VoiceCommandAction.NO_OP,
+            contains_multiple_actions=True,
+            clarification_needed=True,
+            clarification_question=(
+                "Please submit your daily sleep schedule change separately from other updates."
+            ),
+        )
+
+    # Temporary one-night request must NEVER change the recurring profile rule
+    if _SLEEP_TEMP_RE.search(norm):
+        return VoiceCommandIntent(
+            action=VoiceCommandAction.NO_OP,
+            clarification_needed=True,
+            clarification_question=(
+                "Saved sleep settings apply every day. Do you want to update your daily sleep "
+                "schedule permanently, or use Analyze Decision / Plans changed? Replan my day for tonight only?"
+            ),
+        )
+
+    # Collect explicit clock tokens (with AM/PM or colon-separated 24h HH:MM)
+    tokens: list[tuple[int, int, Optional[str], bool]] = []
+    for mt in _TIME_TOKEN_RE.finditer(norm):
+        h = int(mt.group("hour"))
+        mn_str = mt.group("min")
+        mn = int(mn_str) if mn_str is not None else 0
+        mer = mt.group("mer")
+        has_explicit_fmt = bool(mer) or (mn_str is not None and h >= 13) or (mn_str is not None and mt.group("hour").startswith("0"))
+        if has_explicit_fmt:
+            # Avoid matching duplicate overlapping numbers
+            tokens.append((h, mn, mer, True))
+
+    if len(tokens) > 2:
+        return VoiceCommandIntent(
+            action=VoiceCommandAction.NO_OP,
+            clarification_needed=True,
+            clarification_question=(
+                "I noticed more than two sleep times. Please state one bedtime and one wake-up time "
+                "(for example, 10:00 PM to 6:00 AM)."
+            ),
+        )
+
+    if len(tokens) < 2:
+        # Check for bare ambiguous range like "10 to 6"
+        bare = _BARE_RANGE_RE.search(norm)
+        if bare:
+            return VoiceCommandIntent(
+                action=VoiceCommandAction.NO_OP,
+                clarification_needed=True,
+                clarification_question=(
+                    "Please clarify AM/PM or 24-hour times for your daily sleep schedule "
+                    "(for example, 10:00 PM to 6:00 AM or 22:00 to 06:00)."
+                ),
+            )
+        # Missing one or both endpoints -> clarify instead of guessing
+        return VoiceCommandIntent(
+            action=VoiceCommandAction.NO_OP,
+            clarification_needed=True,
+            clarification_question=(
+                "Please provide both your daily bedtime and wake-up time with AM/PM "
+                "(for example, 10:00 PM to 6:00 AM)."
+            ),
+        )
+
+    if not _SLEEP_PERM_RE.search(norm):
+        return VoiceCommandIntent(
+            action=VoiceCommandAction.NO_OP,
+            clarification_needed=True,
+            clarification_question=(
+                "Do you want to make this your permanent daily sleep schedule? "
+                "Reply with e.g. 'Set my daily sleep schedule to 10 PM to 6 AM.'"
+            ),
+        )
+
+    bed_hhmm = _to_24h_hhmm(tokens[0][0], tokens[0][1], tokens[0][2])
+    wake_hhmm = _to_24h_hhmm(tokens[1][0], tokens[1][1], tokens[1][2])
+    if bed_hhmm is None or wake_hhmm is None:
+        return VoiceCommandIntent(
+            action=VoiceCommandAction.NO_OP,
+            clarification_needed=True,
+            clarification_question="Please provide valid clock times (e.g., 10:00 PM to 6:00 AM or 22:00 to 06:00).",
+        )
+
+    return VoiceCommandIntent(
+        action=VoiceCommandAction.UPDATE_SLEEP_SCHEDULE,
+        bedtime_hhmm=bed_hhmm,
+        wake_hhmm=wake_hhmm,
+        is_permanent_sleep_change=True,
+    )
+
+
+def _sleep_window_day_intervals(start_min: int, duration_min: int) -> list[tuple[int, int]]:
+    end = start_min + duration_min
+    if end <= 1440:
+        return [(start_min, end)]
+    return [(start_min, 1440), (0, end - 1440)]
+
+
+def _preview_update_sleep_schedule(
+    personal: PersonalProfileData,
+    intent: VoiceCommandIntent,
+    ref_pkt: datetime,
+    base: dict[str, Any],
+) -> CommandPreview:
+    if intent.is_permanent_sleep_change is False:
+        return CommandPreview(
+            **base,
+            status="needs_clarification",
+            title="Temporary Sleep Change?",
+            summary="Saved sleep rules apply every day across your schedule.",
+            clarification_question=(
+                "Do you want to update your daily sleep schedule permanently, or use Analyze Decision for tonight only?"
+            ),
+        )
+
+    new_bed_min = _parse_hhmm_to_minute(intent.bedtime_hhmm)
+    new_wake_min = _parse_hhmm_to_minute(intent.wake_hhmm)
+    if new_bed_min is None or new_wake_min is None:
+        return CommandPreview(
+            **base,
+            status="needs_clarification",
+            title="Need Both Sleep Times",
+            summary="Could not determine valid bedtime and wake-up times.",
+            clarification_question=(
+                "Please provide both bedtime and wake-up time with AM/PM (for example, 10:00 PM to 6:00 AM)."
+            ),
+        )
+
+    new_span = compute_sleep_duration_minutes(new_bed_min, new_wake_min)
+    if new_span < 240 or new_span > 720:
+        return CommandPreview(
+            **base,
+            status="rejected",
+            title="Invalid Sleep Duration",
+            summary=(
+                f"Sleep duration between {format_minute_of_day_pkt(new_bed_min)} and "
+                f"{format_minute_of_day_pkt(new_wake_min)} is {_format_minutes_short(new_span)}. "
+                "Daily sleep must be between 4 hours and 12 hours."
+            ),
+        )
+
+    if personal.profile.min_sleep_minutes > new_span:
+        return CommandPreview(
+            **base,
+            status="rejected",
+            title="Shorter Than Protected Sleep Minimum",
+            summary=(
+                f"Your protected sleep minimum is {_format_minutes_short(personal.profile.min_sleep_minutes)}, "
+                f"so UniBalance will not silently shorten it to {_format_minutes_short(new_span)}. "
+                "Adjust Protected Sleep explicitly in Edit Profile if intended."
+            ),
+        )
+
+    old_bed_min = personal.bedtime_minute_of_day
+    old_wake_min = personal.wake_minute_of_day
+    old_span = compute_sleep_duration_minutes(old_bed_min, old_wake_min)
+    if old_bed_min == new_bed_min and old_wake_min == new_wake_min:
+        return CommandPreview(
+            **base,
+            status="rejected",
+            title="No Change Needed",
+            summary=(
+                f"Your daily sleep schedule is already {format_minute_of_day_pkt(old_bed_min)} – "
+                f"{format_minute_of_day_pkt(old_wake_min)} PKT."
+            ),
+        )
+
+    # Update the single sleep protected_window without creating duplicates
+    new_windows: list[DailyWindow] = []
+    replaced_sleep = False
+    for win in personal.profile.protected_windows:
+        if win.category == "sleep":
+            if not replaced_sleep:
+                new_windows.append(
+                    win.model_copy(
+                        update={
+                            "start_minute_of_day": new_bed_min,
+                            "duration_minutes": new_span,
+                        }
+                    )
+                )
+                replaced_sleep = True
+        else:
+            new_windows.append(win)
+    if not replaced_sleep:
+        new_windows.insert(
+            0,
+            DailyWindow(
+                id="sleep_custom",
+                label="Night Sleep",
+                category="sleep",
+                start_minute_of_day=new_bed_min,
+                duration_minutes=new_span,
+            ),
+        )
+
+    # Check conflicts without moving deadlines, classes, or meals
+    conflicts: list[str] = []
+    conflicts.extend(
+        validate_weekly_timetable_rules(
+            personal.weekly_timetable, protected_windows=new_windows
+        )
+    )
+    sleep_spans = _sleep_window_day_intervals(new_bed_min, new_span)
+    for win in new_windows:
+        if win.category == "meal":
+            meal_spans = _sleep_window_day_intervals(win.start_minute_of_day, win.duration_minutes)
+            if any(s1 < e2 and s2 < e1 for s1, e1 in sleep_spans for s2, e2 in meal_spans):
+                conflicts.append(
+                    f"New sleep window conflicts with protected meal '{win.label}' "
+                    f"({format_minute_of_day_pkt(win.start_minute_of_day)}–"
+                    f"{format_minute_of_day_pkt((win.start_minute_of_day + win.duration_minutes) % 1440)}). "
+                    "Adjust your meal time or sleep hours first."
+                )
+
+    for comm in personal.fixed_commitments:
+        if comm.end_time <= ref_pkt:
+            continue
+        cs = comm.start_time.astimezone(PKT_TZ)
+        ce = comm.end_time.astimezone(PKT_TZ)
+        day_base = datetime.combine(cs.date(), dt_time(0, 0), tzinfo=PKT_TZ)
+        for day_shift in (-1, 0, 1):
+            ws = day_base + timedelta(days=day_shift, minutes=new_bed_min)
+            we = ws + timedelta(minutes=new_span)
+            if ws < ce and cs < we:
+                conflicts.append(
+                    f"New sleep window conflicts with one-off commitment '{comm.title}' "
+                    f"({_format_pkt_dt(cs)}). Move or remove that commitment first."
+                )
+                break
+
+    if conflicts:
+        return CommandPreview(
+            **base,
+            status="rejected",
+            title="Sleep Schedule Conflict",
+            summary=" ".join(conflicts[:2]),
+        )
+
+    updated_profile = personal.profile.model_copy(
+        update={"protected_windows": new_windows}
+    )
+    candidate = personal.model_copy(
+        update={
+            "profile": updated_profile,
+            "bedtime_minute_of_day": new_bed_min,
+            "wake_minute_of_day": new_wake_min,
+            "updated_at": ref_pkt,
+        }
+    )
+
+    # Preview Today and Tomorrow effects using the real daily planner
+    before_today = build_daily_plan(personal, reference_time=ref_pkt)
+    after_today = build_daily_plan(candidate, reference_time=ref_pkt)
+
+    tomorrow_ref = datetime.combine(
+        ref_pkt.date() + timedelta(days=1),
+        dt_time(new_wake_min // 60, new_wake_min % 60),
+        tzinfo=PKT_TZ,
+    )
+    before_tmrw = build_daily_plan(personal, reference_time=tomorrow_ref)
+    after_tmrw = build_daily_plan(candidate, reference_time=tomorrow_ref)
+
+    old_window_txt = f"{format_minute_of_day_pkt(old_bed_min)}–{format_minute_of_day_pkt(old_wake_min)} PKT"
+    new_window_txt = f"{format_minute_of_day_pkt(new_bed_min)}–{format_minute_of_day_pkt(new_wake_min)} PKT"
+
+    rows = [
+        BeforeAfterItem(field="Daily Sleep Window", before=old_window_txt, after=new_window_txt),
+        BeforeAfterItem(
+            field="Sleep Duration",
+            before=_format_minutes_short(old_span),
+            after=_format_minutes_short(new_span),
+        ),
+        BeforeAfterItem(
+            field="Today's Free Time Before Bed",
+            before=_format_minutes_short(before_today.remaining_productive_minutes),
+            after=_format_minutes_short(after_today.remaining_productive_minutes),
+        ),
+        BeforeAfterItem(
+            field="Today's Scheduled Work",
+            before=_format_minutes_short(before_today.scheduled_before_bedtime_minutes),
+            after=_format_minutes_short(after_today.scheduled_before_bedtime_minutes),
+        ),
+        BeforeAfterItem(
+            field="Tomorrow's Free Time Before Bed",
+            before=_format_minutes_short(before_tmrw.remaining_productive_minutes),
+            after=_format_minutes_short(after_tmrw.remaining_productive_minutes),
+        ),
+    ]
+    consequences = [
+        "Applies as a recurring daily profile rule (permanent in your profile; device storage remains opt-in).",
+        "Preserves all task deadlines, progress, weekly timetable rules, one-offs, balance, and both histories.",
+        "Recomputes Today and tomorrow immediately after confirmation (0 extra AI calls).",
+    ]
+    warnings: list[str] = []
+    if after_today.total_unfinished_minutes > before_today.total_unfinished_minutes:
+        warnings.append(
+            f"Under the new sleep window, {_format_minutes_short(after_today.total_unfinished_minutes)} of "
+            "mandatory work cannot finish before its deadline without cutting sleep."
+        )
+    elif after_today.total_unfinished_minutes > 0:
+        warnings.append(
+            f"{_format_minutes_short(after_today.total_unfinished_minutes)} of mandatory work remains short of its deadline."
+        )
+
+    return _finalize_candidate_preview(
+        base=base,
+        candidate=candidate,
+        title=f"Update Daily Sleep: {new_window_txt}",
+        summary=(
+            f"Change recurring sleep hours from {old_window_txt} ({_format_minutes_short(old_span)}) "
+            f"to {new_window_txt} ({_format_minutes_short(new_span)}) and replan Today & tomorrow."
+        ),
+        before_after_rows=rows,
+        consequences=consequences,
+        warnings=warnings,
+        reference_time=ref_pkt,
+    )
+
+
 def _preview_set_balance(
     personal: PersonalProfileData,
     intent: VoiceCommandIntent,
@@ -1305,6 +1711,19 @@ def generate_update_preview(
             status="rejected",
             title=title,
             summary=reason,
+        )
+
+    det_sleep = parse_explicit_sleep_command(user_text)
+    if det_sleep is not None:
+        return build_update_preview(
+            personal,
+            user_text=user_text,
+            intent=det_sleep,
+            reference_time=ref_pkt,
+            command_id=cmd_id,
+            model_used="local-sleep-parser",
+            request_count=0,
+            elapsed_ms=0,
         )
 
     svc = gemini_service if gemini_service is not None else GeminiService()

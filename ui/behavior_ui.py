@@ -749,6 +749,10 @@ def render_activity_and_insights_panel(
     *,
     reference_time: Optional[datetime] = None,
     is_demo: bool = False,
+    demo_profile_key: Optional[str] = None,
+    demo_preview_key: Optional[str] = None,
+    demo_feedback_key: Optional[str] = None,
+    key_prefix_override: Optional[str] = None,
 ) -> None:
     """Render the complete 'My Activity & Insights' analytics & recommendations section."""
     import streamlit as st
@@ -764,8 +768,7 @@ def render_activity_and_insights_panel(
     )
 
     st.caption(
-        "Transparent deterministic statistical learning on activities you explicitly log (0 AI calls). "
-        "UniBalance does not monitor screen time or track device activity in the background."
+        "Learned locally from activities you log (0 AI calls). No background tracking."
     )
 
     if summary.total_records == 0:
@@ -805,7 +808,7 @@ def render_activity_and_insights_panel(
     default_period_idx = (
         1 if (is_demo or summary.today_summary.total_recorded_minutes == 0) else 0
     )
-    key_prefix = "ub_bl_demo" if is_demo else "ub_bl_user"
+    key_prefix = key_prefix_override or ("ub_bl_demo" if is_demo else "ub_bl_user")
     period_choice = st.radio(
         "Activity window",
         options=["Today", "Last 7 Days"],
@@ -864,7 +867,11 @@ def render_activity_and_insights_panel(
     # Personalized Insight Cards + Preview & Apply Action
     if summary.insights:
         st.markdown("**Personalized Insights**")
-        preview_key = KEY_BEHAVIOR_DEMO_PREVIEW_ID if is_demo else KEY_PREVIEW_INSIGHT_ID
+        preview_key = (
+            demo_preview_key
+            if demo_preview_key is not None
+            else (KEY_BEHAVIOR_DEMO_PREVIEW_ID if is_demo else KEY_PREVIEW_INSIGHT_ID)
+        )
         active_preview_id = state.get(preview_key)
 
         for ins in summary.insights:
@@ -914,9 +921,11 @@ def render_activity_and_insights_panel(
                             applied_prev: RoutineUpdatePreview,
                         ) -> None:
                             if is_demo:
-                                state[KEY_BEHAVIOR_DEMO_PROFILE] = updated_p
-                                state[KEY_BEHAVIOR_DEMO_PREVIEW_ID] = None
-                                state[KEY_BEHAVIOR_DEMO_FEEDBACK] = (
+                                target_prof_key = demo_profile_key or KEY_BEHAVIOR_DEMO_PROFILE
+                                target_fb_key = demo_feedback_key or KEY_BEHAVIOR_DEMO_FEEDBACK
+                                state[target_prof_key] = updated_p
+                                state[preview_key] = None
+                                state[target_fb_key] = (
                                     "success",
                                     f"Applied in demo only: {applied_prev.target_label} updated "
                                     f"from {applied_prev.current_duration_minutes}m to "
